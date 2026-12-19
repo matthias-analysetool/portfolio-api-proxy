@@ -2,6 +2,6 @@
   "name": "portfolio-api-proxy",
   "private": true,
   "dependencies": {
-    "@block65/webcrypto-web-push": "^0.0.1"
+    "@block65/webcrypto-web-push": "latest"
   }
 }
