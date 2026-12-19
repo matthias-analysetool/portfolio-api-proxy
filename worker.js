@@ -1,4 +1,4 @@
-import { buildPushPayload, vapidHelper } from "@block65/webcrypto-web-push";
+import { buildPushPayload } from "@block65/webcrypto-web-push";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -17,15 +17,13 @@ function jsonResponse(data, status = 200) {
 }
 
 function validateEnv(env) {
-  const missing = [
+  return [
     "SUPABASE_URL",
     "SUPABASE_SECRET_KEY",
     "VAPID_PUBLIC_KEY",
     "VAPID_PRIVATE_KEY",
     "VAPID_SUBJECT",
   ].filter((key) => !env[key]);
-
-  return missing;
 }
 
 async function supabaseRequest(env, path, options = {}) {
@@ -92,7 +90,6 @@ async function handlePushSubscribe(request, env) {
     return jsonResponse({ ok: false, error: "Invalid push subscription" }, 400);
   }
 
-  // Passe den Tabellennamen (z. B. push_subscriptions) an dein Supabase-Schema an.
   const rows = await supabaseRequest(env, "push_subscriptions?on_conflict=endpoint", {
     method: "POST",
     headers: {
@@ -158,7 +155,6 @@ async function runScheduledCheck(env) {
     return;
   }
 
-  // Optional: Hier deine Kurs-/Signalprüfung einhängen und bei Treffer Subscriptions laden.
   const subscriptions = await supabaseRequest(env, "push_subscriptions?limit=50", {
     method: "GET",
   });
@@ -166,9 +162,6 @@ async function runScheduledCheck(env) {
   if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
     return;
   }
-
-  // Beispiel: Nur auslösen, wenn du eine Alert-Logik ergänzt hast.
-  void vapidHelper;
 }
 
 export default {
