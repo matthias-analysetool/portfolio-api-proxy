@@ -222,7 +222,4 @@ export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(runScheduledCheck(env));
   },
-};
-```[cite: 12]
-
-Nach dem Commit auf `main` deployt Cloudflare automatisch neu; danach ist der `404` auf `/push-subscribe` weg[cite: 6, 7, 12]. Falls im Dashboard danach immer noch `0 Titel` steht, schick mir kurz die `fetch`-Zeile aus deiner `index.html` im Repo `portfolio-dashboard`[cite: 5].
+}
