@@ -2,7 +2,7 @@ import { buildPushPayload } from "@block65/webcrypto-web-push";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
@@ -17,20 +17,19 @@ function jsonResponse(data, status = 200) {
 }
 
 function validateEnv(env) {
-  return [
+  const required = [
     "SUPABASE_URL",
     "SUPABASE_SECRET_KEY",
     "VAPID_PUBLIC_KEY",
     "VAPID_PRIVATE_KEY",
     "VAPID_SUBJECT",
-  ].filter((key) => !env[key]);
+  ];
+  return required.filter((key) => !env[key]);
 }
 
 async function supabaseRequest(env, path, options = {}) {
-  const baseUrl = env.SUPABASE_URL.replace(/\/+$/, "");
-  const url = `${baseUrl}/rest/v1/${path}`;
-
-  const res = await fetch(url, {
+  const baseUrl = String(env.SUPABASE_URL || "").replace(/\/+$/, "");
+  const response = await fetch(`${baseUrl}/rest/v1/${path}`, {
     ...options,
     headers: {
       apikey: env.SUPABASE_SECRET_KEY,
@@ -41,126 +40,122 @@ async function supabaseRequest(env, path, options = {}) {
     },
   });
 
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`Supabase error ${res.status}: ${body}`);
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Supabase ${response.status}: ${errorText}`);
   }
 
-  const text = await res.text();
-  return text ? JSON.parse(text) : null;
+  if (response.status === 204) {
+    return null;
+  }
+  return response.json();
 }
 
-async function sendWebPush(subscription, payloadObj, env) {
+async function sendWebPush(subscription, payload, env) {
   const vapid = {
     subject: env.VAPID_SUBJECT,
     publicKey: env.VAPID_PUBLIC_KEY,
     privateKey: env.VAPID_PRIVATE_KEY,
   };
 
-  const payload = await buildPushPayload(
+  const pushMessage = await buildPushPayload(
     {
-      data: JSON.stringify(payloadObj),
-      options: {
-        TTL: 3600,
-        urgency: "normal",
-      },
+      data: JSON.stringify(payload),
+      options: { TTL: 3600 },
     },
     subscription,
     vapid
   );
 
-  const res = await fetch(subscription.endpoint, {
-    method: payload.method,
-    headers: payload.headers,
-    body: payload.body,
+  const response = await fetch(subscription.endpoint, {
+    method: "POST",
+    headers: pushMessage.headers,
+    body: pushMessage.body,
   });
 
   return {
-    ok: res.ok,
-    status: res.status,
-    endpoint: subscription.endpoint,
+    ok: response.ok,
+    status: response.status,
   };
 }
 
-async function handlePushSubscribe(request, env) {
-  const body = await request.json().catch(() => null);
-  const subscription = body?.subscription;
-
-  if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
-    return jsonResponse({ ok: false, error: "Invalid push subscription" }, 400);
-  }
-
-  const rows = await supabaseRequest(env, "push_subscriptions?on_conflict=endpoint", {
-    method: "POST",
-    headers: {
-      Prefer: "resolution=merge-duplicates,return=representation",
-    },
-    body: JSON.stringify({
-      endpoint: subscription.endpoint,
-      p256dh: subscription.keys.p256dh,
-      auth: subscription.keys.auth,
-      user_agent: request.headers.get("User-Agent") || "",
-      updated_at: new Date().toISOString(),
-    }),
-  });
-
-  return jsonResponse({ ok: true, saved: Array.isArray(rows) ? rows.length : 1 });
-}
-
-async function handlePushTest(request, env) {
-  const body = await request.json().catch(() => ({}));
-  const targetEndpoint = body?.endpoint;
-
-  const query = targetEndpoint
-    ? `push_subscriptions?endpoint=eq.${encodeURIComponent(targetEndpoint)}`
-    : "push_subscriptions?limit=20";
-
-  const subscriptions = await supabaseRequest(env, query, { method: "GET" });
+async function broadcastAlertNotification(env, payload) {
+  const subscriptions = await supabaseRequest(env, "push_subscriptions?select=*");
   if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
-    return jsonResponse({ ok: false, error: "No subscriptions found" }, 404);
+    return [];
   }
 
   const results = [];
   for (const row of subscriptions) {
-    const sub = {
+    const subscription = {
       endpoint: row.endpoint,
       keys: {
         p256dh: row.p256dh,
         auth: row.auth,
       },
     };
-    try {
-      const sent = await sendWebPush(
-        sub,
-        {
-          title: body?.title || "Portfolio Alert",
-          body: body?.body || "Test-Benachrichtigung vom Cloudflare Worker.",
-          url: body?.url || "/",
-        },
-        env
-      );
-      results.push(sent);
-    } catch (err) {
-      results.push({ ok: false, endpoint: row.endpoint, error: String(err) });
-    }
+    const res = await sendWebPush(subscription, payload, env);
+    results.push({ endpoint: row.endpoint, ...res });
+  }
+  return results;
+}
+
+async function handlePushSubscribe(request, env) {
+  const body = await request.json();
+  const sub = body?.subscription || body;
+  const endpoint = sub?.endpoint;
+  const p256dh = sub?.keys?.p256dh;
+  const auth = sub?.keys?.auth;
+
+  if (!endpoint || !p256dh || !auth) {
+    return jsonResponse({ ok: false, error: "Invalid push subscription" }, 400);
   }
 
-  return jsonResponse({ ok: true, results });
+  const rows = await supabaseRequest(
+    env,
+    "push_subscriptions?on_conflict=endpoint",
+    {
+      method: "POST",
+      body: JSON.stringify([{ endpoint, p256dh, auth }]),
+    }
+  );
+  return jsonResponse({ ok: true, subscription: rows?.[0] || null });
+}
+
+async function handlePushTest(env) {
+  const results = await broadcastAlertNotification(env, {
+    title: "Portfolio Dashboard",
+    body: "Test-Benachrichtigung vom Worker ist aktiv.",
+    url: "https://matthias-analysetool.github.io/portfolio-dashboard/",
+  });
+  return jsonResponse({ ok: true, sent: results.length, results });
 }
 
 async function runScheduledCheck(env) {
-  const missing = validateEnv(env);
-  if (missing.length > 0) {
-    console.error("Missing env vars:", missing.join(", "));
+  const assets = await supabaseRequest(
+    env,
+    "assets?select=*&alert_enabled=eq.true"
+  );
+  if (!Array.isArray(assets) || assets.length === 0) {
     return;
   }
 
-  const subscriptions = await supabaseRequest(env, "push_subscriptions?limit=50", {
-    method: "GET",
-  });
-
+  const subscriptions = await supabaseRequest(env, "push_subscriptions?select=*");
   if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
     return;
+  }
+
+  for (const asset of assets) {
+    await supabaseRequest(env, "alert_dispatch_log", {
+      method: "POST",
+      body: JSON.stringify([
+        {
+          asset_id: asset.id ?? null,
+          symbol: asset.symbol ?? asset.ticker ?? null,
+          status: "checked",
+        },
+      ]),
+    });
   }
 }
 
@@ -173,7 +168,10 @@ export default {
     const missing = validateEnv(env);
     if (missing.length > 0) {
       return jsonResponse(
-        { ok: false, error: `Missing environment variables: ${missing.join(", ")}` },
+        {
+          ok: false,
+          error: `Missing environment variables: ${missing.join(", ")}`,
+        },
         500
       );
     }
@@ -188,21 +186,34 @@ export default {
         });
       }
 
-      if (request.method === "POST" && url.pathname === "/push-subscribe") {
+      if (request.method === "GET" && url.pathname === "/dashboard") {
+        const assets = await supabaseRequest(env, "assets?select=*");
+        const todos = await supabaseRequest(env, "depot_todos?select=*");
+        return jsonResponse({
+          ok: true,
+          assets: Array.isArray(assets) ? assets : [],
+          todos: Array.isArray(todos) ? todos : [],
+        });
+      }
+
+      if (request.method === "POST" && url.pathname === "/push/subscribe") {
         return await handlePushSubscribe(request, env);
       }
 
-      if (request.method === "POST" && url.pathname === "/push-test") {
-        return await handlePushTest(request, env);
+      if (request.method === "POST" && url.pathname === "/push/test") {
+        return await handlePushTest(env);
       }
 
       return jsonResponse({ ok: false, error: "Not found" }, 404);
     } catch (err) {
-      return jsonResponse({ ok: false, error: String(err) }, 500);
+      return jsonResponse(
+        { ok: false, error: err?.message || "Internal worker error" },
+        500
+      );
     }
   },
 
-  async scheduled(event, env, ctx) {
+  async scheduled(_event, env, ctx) {
     ctx.waitUntil(runScheduledCheck(env));
   },
 };
