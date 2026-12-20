@@ -1,6 +1,12 @@
 name = "portfolio-api-proxy"
 main = "worker.js"
 compatibility_date = "2026-10-01"
+keep_vars = true
+
+[vars]
+SUPABASE_URL = "https://hbmvobxrxtthjdqhiyzg.supabase.co"
+VAPID_SUBJECT = "https://matthias-analysetool.github.io/portfolio-dashboard/"
+VAPID_PUBLIC_KEY = "DEIN_VOLLSTAENDIGER_VAPID_PUBLIC_KEY"
 
 [triggers]
 crons = ["*/15 * * * *"]
