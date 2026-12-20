@@ -6,7 +6,7 @@ keep_vars = true
 [vars]
 SUPABASE_URL = "https://hbmvobxrxtthjdqhiyzg.supabase.co"
 VAPID_SUBJECT = "https://matthias-analysetool.github.io/portfolio-dashboard/"
-VAPID_PUBLIC_KEY = "DEIN_VOLLSTAENDIGER_VAPID_PUBLIC_KEY"
+VAPID_PUBLIC_KEY = "BHN67FNJb-7Bf8m37AYMuFNUHprT1sa_tkr1JHNyg8AoipaLjb85ruFLpsFjeREqiZpF5B0-jKeJzmjZWoQIHEA"
 
 [triggers]
 crons = ["*/15 * * * *"]
