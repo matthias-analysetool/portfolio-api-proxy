@@ -1,7 +1,11 @@
+import { buildPushPayload } from "@block65/webcrypto-web-push";
+
+const ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-Admin-Pin, Authorization",
+  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Pin",
 };
 
 function jsonResponse(payload, status = 200) {
@@ -15,401 +19,440 @@ function jsonResponse(payload, status = 200) {
 }
 
 function toNum(v) {
+  if (v === null || v === undefined || v === "") return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
 
-function supaHeaders(env, extra = {}) {
-  const key = env.SUPABASE_SECRET_KEY || env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_ANON_KEY;
+function getSupabaseConfig(env) {
+  const url = String(env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const key = String(env.SUPABASE_SECRET_KEY || env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (!url || !key) {
+    throw new Error("SUPABASE_URL oder SUPABASE_SECRET_KEY fehlt in Cloudflare.");
+  }
   return {
-    apikey: key,
-    Authorization: `Bearer ${key}`,
-    "Content-Type": "application/json",
-    ...extra,
+    url,
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json",
+    },
   };
 }
 
-async function supaGet(env, path) {
-  const url = `${env.SUPABASE_URL}/rest/v1/${path}`;
-  const res = await fetch(url, { headers: supaHeaders(env) });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Supabase GET ${path} (${res.status}): ${text}`);
-  }
-  return res.json();
+function hasVapidConfig(env) {
+  return Boolean(
+    String(env.VAPID_PUBLIC_KEY || "").trim() &&
+      String(env.VAPID_PRIVATE_KEY || "").trim() &&
+      String(env.VAPID_SUBJECT || "").trim()
+  );
 }
 
-async function supaPost(env, path, body, prefer = "return=representation") {
-  const url = `${env.SUPABASE_URL}/rest/v1/${path}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: supaHeaders(env, { Prefer: prefer }),
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Supabase POST ${path} (${res.status}): ${text}`);
-  }
-  const text = await res.text();
-  return text ? JSON.parse(text) : null;
+function checkPin(request, env) {
+  const expected = String(env.ADMIN_PIN || "").trim();
+  if (!expected) return true;
+  return String(request.headers.get("X-Admin-Pin") || "").trim() === expected;
 }
 
-async function supaPatch(env, path, body) {
-  const url = `${env.SUPABASE_URL}/rest/v1/${path}`;
-  const res = await fetch(url, {
-    method: "PATCH",
-    headers: supaHeaders(env, { Prefer: "return=representation" }),
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Supabase PATCH ${path} (${res.status}): ${text}`);
-  }
-  const text = await res.text();
-  return text ? JSON.parse(text) : null;
-}
-
-async function supaDelete(env, path) {
-  const url = `${env.SUPABASE_URL}/rest/v1/${path}`;
-  const res = await fetch(url, {
-    method: "DELETE",
-    headers: supaHeaders(env),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Supabase DELETE ${path} (${res.status}): ${text}`);
-  }
-}
-
-async function getUsdToEur(env) {
+async function safeJson(res, fallback) {
+  if (!res || !res.ok) return fallback;
   try {
-    if (env.TWELVE_DATA_API_KEY) {
-      const r = await fetch(
-        `https://api.twelvedata.com/price?symbol=USD/EUR&apikey=${encodeURIComponent(env.TWELVE_DATA_API_KEY)}`
-      );
-      const d = await r.json();
-      const px = toNum(d?.price);
-      if (px && px > 0.3 && px < 2.5) return px;
+    return await res.json();
+  } catch {
+    return fallback;
+  }
+}
+
+function evaluatePositionStatus({ priceEur, buyTargetEur, sellTargetEur, entryPriceEur, riskFloorEur }) {
+  if (priceEur === null || !Number.isFinite(priceEur) || priceEur <= 0) {
+    return { status: "OFFEN", positionText: "Kein aktueller Kurs" };
+  }
+  if (entryPriceEur !== null && entryPriceEur > 0) {
+    if (riskFloorEur !== null && riskFloorEur > 0 && priceEur <= riskFloorEur) {
+      return { status: "RISIKO", positionText: `Unter Risiko-Schwelle (${riskFloorEur.toFixed(2)} €)` };
+    }
+    if ((priceEur - entryPriceEur) / entryPriceEur <= -0.15) {
+      return { status: "RISIKO", positionText: "Rückschlag >= 15 % unter Einstand" };
+    }
+  }
+  if (buyTargetEur !== null && buyTargetEur > 0 && priceEur <= buyTargetEur) {
+    return { status: "KAUFEN", positionText: `<= Kaufziel (${buyTargetEur.toFixed(2)} €)` };
+  }
+  if (sellTargetEur !== null && sellTargetEur > 0 && priceEur >= sellTargetEur) {
+    return { status: "VERKAUFEN", positionText: `>= Verkaufsziel (${sellTargetEur.toFixed(2)} €)` };
+  }
+  return { status: "HALTEN", positionText: "Innerhalb der Haltespanne" };
+}
+
+async function fetchUsdEurFx() {
+  try {
+    const res = await fetch("https://api.frankfurter.dev/v2/rate/usd/eur");
+    if (res.ok) {
+      const rate = toNum((await res.json())?.rate);
+      if (rate !== null && rate > 0.5 && rate < 1.5) return { rate, source: "frankfurter" };
     }
   } catch {}
   try {
-    const r = await fetch("https://api.frankfurter.app/latest?from=USD&to=EUR");
-    const d = await r.json();
-    const px = toNum(d?.rates?.EUR);
-    if (px) return px;
-  } catch {}
-  return 0.93;
-}
-
-function toEur(price, currency, usdToEur) {
-  const p = toNum(price);
-  if (p == null) return null;
-  const cur = (currency || "USD").toUpperCase();
-  if (cur === "EUR") return p;
-  if (cur === "USD") return p * usdToEur;
-  if (cur === "HKD") return p * usdToEur * 0.128;
-  if (cur === "GBP") return p * usdToEur * 1.27;
-  return p * usdToEur;
-}
-
-function computeActionStatus(item) {
-  const px = toNum(item.price_eur);
-  const floor = toNum(item.risk_floor_eur);
-  const buy = toNum(item.buy_target_eur);
-  const sell = toNum(item.sell_target_eur);
-  if (px != null && floor != null && px <= floor) return "RISIKO";
-  if (px != null && buy != null && px <= buy) return "KAUFEN";
-  if (px != null && sell != null && px >= sell) return "VERKAUFEN";
-  return "HALTEN";
-}
-
-async function handleDashboard(env) {
-  const [assets, snapshots, targets, reports, news, todos, fxRate] = await Promise.all([
-    supaGet(env, "assets?select=*&order=name.asc").catch(() => []),
-    supaGet(env, "price_snapshots?select=*&order=fetched_at.desc&limit=1000").catch(() => []),
-    supaGet(env, "asset_targets?select=*").catch(() => []),
-    supaGet(env, "financial_reports?select=*").catch(() => []),
-    supaGet(env, "news_events?select=*&order=published_at.desc&limit=300").catch(() => []),
-    supaGet(env, "todos?select=*&order=created_at.desc").catch(() => []),
-    getUsdToEur(env),
-  ]);
-
-  const latestSnap = new Map();
-  for (const s of snapshots) {
-    if (!latestSnap.has(s.symbol)) latestSnap.set(s.symbol, s);
-  }
-  const targetMap = new Map(targets.map((t) => [t.symbol, t]));
-  const reportMap = new Map(reports.map((r) => [r.symbol, r]));
-
-  const items = assets.map((a) => {
-    const snap = latestSnap.get(a.symbol) || {};
-    const tgt = targetMap.get(a.symbol) || {};
-    const rep = reportMap.get(a.symbol) || {};
-
-    const latestCurrency = snap.currency || a.currency || "USD";
-    const latestPrice = toNum(snap.price ?? snap.close ?? a.price);
-    const priceEur = toNum(snap.price_eur) ?? toEur(latestPrice, latestCurrency, fxRate);
-
-    const buyTarget = toNum(tgt.buy_target_eur ?? a.buy_target_eur);
-    const sellTarget = toNum(tgt.sell_target_eur ?? a.sell_target_eur);
-    const entryPrice = toNum(tgt.entry_price_eur ?? a.entry_price_eur);
-    const riskFloor = toNum(tgt.risk_floor_eur ?? a.risk_floor_eur);
-
-    const w52Low = toNum(snap.week52_low_eur ?? snap.week52_low);
-    const w52High = toNum(snap.week52_high_eur ?? snap.week52_high);
-    let w52Pos = toNum(snap.week52_pos_pct);
-    if (w52Pos == null && priceEur != null && w52Low != null && w52High != null && w52High > w52Low) {
-      w52Pos = Math.round(((priceEur - w52Low) / (w52High - w52Low)) * 100);
+    const res = await fetch("https://api.frankfurter.app/latest?from=USD&to=EUR");
+    if (res.ok) {
+      const rate = toNum((await res.json())?.rates?.EUR);
+      if (rate !== null && rate > 0.5 && rate < 1.5) return { rate, source: "frankfurter" };
     }
+  } catch {}
+  return { rate: 0.93, source: "fallback" };
+}
 
-    const row = {
-      symbol: a.symbol,
-      name: a.name || a.symbol,
-      wkn: a.wkn || null,
-      isin: a.isin || null,
-      is_owned: Boolean(tgt.is_owned ?? a.is_owned),
-      alert_enabled: Boolean(tgt.alert_enabled ?? a.alert_enabled),
-      buy_target_eur: buyTarget,
-      sell_target_eur: sellTarget,
-      entry_price_eur: entryPrice,
-      risk_floor_eur: riskFloor,
-      latest_price: latestPrice,
-      latest_currency: latestCurrency,
-      price_eur: priceEur,
-      week52_low_eur: w52Low,
-      week52_high_eur: w52High,
-      week52_pos_pct: w52Pos,
-      position_text: snap.fetched_at ? `Stand ${new Date(snap.fetched_at).toLocaleDateString("de-DE")}` : "Kein Kurs",
-      investment_thesis: a.investment_thesis || rep.risk_details || "",
-      report: rep,
+function currencyFactor(currency, usdToEur) {
+  const c = String(currency || "USD").toUpperCase();
+  if (c === "EUR") return 1;
+  if (c === "HKD") return usdToEur / 7.78;
+  if (c === "GBP") return usdToEur * 1.27;
+  if (c === "CHF") return usdToEur * 1.13;
+  return usdToEur;
+}
+
+async function fetchYahooQuote(yahooSymbol, fallbackCurrency) {
+  if (!yahooSymbol) return null;
+  try {
+    const res = await fetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=1d&range=5d`,
+      { headers: { "User-Agent": "Mozilla/5.0" } }
+    );
+    if (!res.ok) return null;
+    const meta = (await res.json())?.chart?.result?.[0]?.meta;
+    const price = toNum(meta?.regularMarketPrice) ?? toNum(meta?.chartPreviousClose);
+    if (price === null || price <= 0) return null;
+    return {
+      price,
+      currency: meta?.currency || fallbackCurrency || (yahooSymbol.endsWith(".DE") ? "EUR" : "USD"),
+      source: "yahoo",
     };
-    row.action_status = computeActionStatus(row);
-    return row;
-  });
-
-  const counts = {
-    buy: items.filter((i) => i.action_status === "KAUFEN").length,
-    sell: items.filter((i) => i.action_status === "VERKAUFEN").length,
-    risk: items.filter((i) => i.action_status === "RISIKO").length,
-  };
-
-  return jsonResponse({
-    ok: true,
-    items,
-    news,
-    todos,
-    fx: { usd_to_eur: fxRate },
-    counts,
-  });
+  } catch {
+    return null;
+  }
 }
 
-async function fetchQuoteProvider(env, symbol) {
-  let price = null;
-  let currency = "USD";
+async function fetchAssetQuote(asset, env) {
+  const provSym = asset.provider_symbol || asset.symbol;
+  const isCrypto = asset.quote_provider === "finnhub_crypto";
+  const isEuropean =
+    String(provSym).includes(".DE") || String(provSym).includes(".F") || String(provSym).includes(".HK");
 
-  if (env.FINNHUB_API_KEY) {
+  if (!isEuropean && env.FINNHUB_API_KEY && (asset.quote_provider === "finnhub" || isCrypto)) {
     try {
-      const r = await fetch(
-        `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(symbol)}&token=${encodeURIComponent(env.FINNHUB_API_KEY)}`
+      const res = await fetch(
+        `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(provSym)}&token=${encodeURIComponent(env.FINNHUB_API_KEY)}`
       );
-      const d = await r.json();
-      if (toNum(d?.c) && Number(d.c) > 0) {
-        price = Number(d.c);
-        currency = symbol.endsWith(".DE") || symbol.endsWith(".F") ? "EUR" : symbol.endsWith(".HK") ? "HKD" : "USD";
+      const c = toNum((await res.json())?.c);
+      if (res.ok && c !== null && c > 0) {
+        return { price: c, currency: asset.currency || "USD", source: "finnhub" };
       }
     } catch {}
   }
 
-  if (price == null && env.TWELVE_DATA_API_KEY) {
-    try {
-      const r = await fetch(
-        `https://api.twelvedata.com/price?symbol=${encodeURIComponent(symbol)}&apikey=${encodeURIComponent(env.TWELVE_DATA_API_KEY)}`
-      );
-      const d = await r.json();
-      if (toNum(d?.price) && Number(d.price) > 0) {
-        price = Number(d.price);
-        currency = symbol.endsWith(".DE") || symbol.endsWith(".F") ? "EUR" : symbol.endsWith(".HK") ? "HKD" : "USD";
-      }
-    } catch {}
+  const yahooSym = isCrypto ? `${asset.symbol}-USD` : provSym;
+  const yq = await fetchYahooQuote(yahooSym, asset.currency);
+  if (yq) return yq;
+
+  if (yahooSym !== asset.symbol) {
+    const yq2 = await fetchYahooQuote(asset.symbol, asset.currency);
+    if (yq2) return yq2;
   }
-
-  return price != null ? { symbol, price, currency } : null;
-}
-
-async function handleSyncQuotes(env, url) {
-  const batch = Number(url.searchParams.get("batch") || "0");
-  const limit = Number(url.searchParams.get("limit") || "10");
-  const fxRate = await getUsdToEur(env);
-  const assets = await supaGet(env, "assets?select=symbol,currency&order=symbol.asc");
-  const slice = assets.slice(batch * limit, (batch + 1) * limit);
-
-  let updated = 0;
-  for (const a of slice) {
-    const q = await fetchQuoteProvider(env, a.symbol);
-    if (!q) continue;
-    const priceEur = toEur(q.price, q.currency, fxRate);
-    await supaPost(env, "price_snapshots", {
-      symbol: a.symbol,
-      price: q.price,
-      currency: q.currency,
-      price_eur: priceEur,
-      fetched_at: new Date().toISOString(),
-    }).catch(() => {});
-    updated++;
-  }
-  return jsonResponse({ ok: true, batch, count: slice.length, updated });
-}
-
-async function handleSyncNews(env) {
-  if (!env.FINNHUB_API_KEY) return jsonResponse({ ok: true, inserted: 0, note: "No FINNHUB_API_KEY" });
-  const assets = await supaGet(env, "assets?select=symbol&limit=15");
-  const to = new Date().toISOString().slice(0, 10);
-  const from = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-  let inserted = 0;
-
-  for (const a of assets) {
-    if (a.symbol.includes(".")) continue;
-    try {
-      const r = await fetch(
-        `https://finnhub.io/api/v1/company-news?symbol=${encodeURIComponent(a.symbol)}&from=${from}&to=${to}&token=${encodeURIComponent(env.FINNHUB_API_KEY)}`
-      );
-      const list = await r.json();
-      if (!Array.isArray(list)) continue;
-      for (const n of list.slice(0, 3)) {
-        if (!n.headline || !n.url) continue;
-        await supaPost(
-          env,
-          "news_events",
-          {
-            symbol: a.symbol,
-            headline: n.headline,
-            url: n.url,
-            source: n.source || "Finnhub",
-            sentiment: "NEUTRAL",
-            published_at: n.datetime ? new Date(n.datetime * 1000).toISOString() : new Date().toISOString(),
-          },
-          "resolution=ignore-duplicates,return=minimal"
-        ).catch(() => {});
-        inserted++;
-      }
-    } catch {}
-  }
-  return jsonResponse({ ok: true, inserted });
-}
-
-async function handleDualQuote(env, url) {
-  const symbol = (url.searchParams.get("symbol") || "").trim();
-  if (!symbol) return jsonResponse({ ok: false, error: "Missing symbol" }, 400);
-  const fxRate = await getUsdToEur(env);
-  const base = symbol.split(".")[0];
-  const [us, eu] = await Promise.all([
-    fetchQuoteProvider(env, base),
-    fetchQuoteProvider(env, symbol.endsWith(".DE") ? symbol : `${base}.DE`),
-  ]);
-  return jsonResponse({
-    ok: true,
-    symbol,
-    usQuote: us ? { ...us, price_eur: toEur(us.price, us.currency, fxRate) } : null,
-    euQuote: eu ? { ...eu, price_eur: toEur(eu.price, eu.currency, fxRate) } : null,
-  });
-}
-
-async function handleHistory(env, url) {
-  const symbol = (url.searchParams.get("symbol") || "").trim();
-  if (!symbol) return jsonResponse({ ok: false, error: "Missing symbol" }, 400);
 
   if (env.TWELVE_DATA_API_KEY) {
     try {
-      const r = await fetch(
-        `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=1day&outputsize=60&apikey=${encodeURIComponent(env.TWELVE_DATA_API_KEY)}`
+      const tdSym = asset.twelve_symbol || asset.symbol;
+      const res = await fetch(
+        `https://api.twelvedata.com/price?symbol=${encodeURIComponent(tdSym)}&apikey=${encodeURIComponent(env.TWELVE_DATA_API_KEY)}`
       );
-      const d = await r.json();
-      if (Array.isArray(d?.values) && d.values.length) {
-        const series = d.values
-          .slice()
-          .reverse()
-          .map((v) => ({ date: v.datetime, close: Number(v.close) }))
-          .filter((p) => Number.isFinite(p.close));
-        return jsonResponse({ ok: true, symbol, currency: d.meta?.currency || "USD", series });
+      const px = toNum((await res.json())?.price);
+      if (res.ok && px !== null && px > 0) {
+        return {
+          price: px,
+          currency: String(asset.symbol).endsWith(".DE") ? "EUR" : asset.currency || "USD",
+          source: "twelvedata",
+        };
       }
     } catch {}
   }
 
-  const snaps = await supaGet(
-    env,
-    `price_snapshots?symbol=eq.${encodeURIComponent(symbol)}&order=fetched_at.asc&limit=60`
-  ).catch(() => []);
-  return jsonResponse({
+  return null;
+}
+
+async function syncBatchQuotes(sb, env, batchIndex, limit) {
+  const assetsRes = await fetch(`${sb.url}/rest/v1/assets?is_active=eq.true&order=symbol.asc`, {
+    headers: sb.headers,
+  });
+  const assets = await safeJson(assetsRes, []);
+  if (!Array.isArray(assets) || !assets.length) {
+    return { ok: false, error: "Keine aktiven Titel gefunden.", total: 0, hasMore: false };
+  }
+
+  const start = batchIndex * limit;
+  const slice = assets.slice(start, start + limit);
+  const rows = [];
+  const missing = [];
+
+  if (batchIndex === 0) {
+    const fx = await fetchUsdEurFx();
+    rows.push({ symbol: "USDEUR", price: fx.rate, currency: "EUR", source: fx.source });
+  }
+
+  for (const asset of slice) {
+    const q = await fetchAssetQuote(asset, env);
+    if (q) {
+      rows.push({
+        symbol: asset.symbol,
+        price: q.price,
+        currency: q.currency,
+        source: `${q.source}-sync`,
+      });
+    } else {
+      missing.push(asset.symbol);
+    }
+  }
+
+  if (rows.length) {
+    await fetch(`${sb.url}/rest/v1/price_snapshots`, {
+      method: "POST",
+      headers: { ...sb.headers, Prefer: "return=minimal" },
+      body: JSON.stringify(rows),
+    });
+  }
+
+  return {
     ok: true,
-    symbol,
-    currency: "EUR",
-    series: snaps.map((s) => ({
-      date: (s.fetched_at || "").slice(0, 10),
-      close: Number(s.price_eur ?? s.price ?? 0),
-    })),
-  });
-}
-
-async function handleToggleOwned(env, request) {
-  const body = await request.json();
-  const symbol = body.symbol;
-  if (!symbol) return jsonResponse({ ok: false, error: "Missing symbol" }, 400);
-  const existing = await supaGet(env, `asset_targets?symbol=eq.${encodeURIComponent(symbol)}`).catch(() => []);
-  const patch = {};
-  for (const k of ["is_owned", "alert_enabled", "entry_price_eur", "risk_floor_eur"]) {
-    if (body[k] !== undefined) patch[k] = body[k];
-  }
-  if (existing.length) {
-    await supaPatch(env, `asset_targets?symbol=eq.${encodeURIComponent(symbol)}`, patch);
-  } else {
-    await supaPost(env, "asset_targets", { symbol, ...patch });
-  }
-  return jsonResponse({ ok: true });
-}
-
-async function handleTargets(env, request) {
-  const body = await request.json();
-  const symbol = body.symbol;
-  if (!symbol) return jsonResponse({ ok: false, error: "Missing symbol" }, 400);
-  const existing = await supaGet(env, `asset_targets?symbol=eq.${encodeURIComponent(symbol)}`).catch(() => []);
-  const patch = {
-    buy_target_eur: body.buy_target_eur === "" ? null : toNum(body.buy_target_eur),
-    sell_target_eur: body.sell_target_eur === "" ? null : toNum(body.sell_target_eur),
+    batch: batchIndex,
+    limit,
+    total: assets.length,
+    processed: slice.length,
+    savedCount: rows.length,
+    missing,
+    hasMore: start + limit < assets.length,
   };
-  if (existing.length) {
-    await supaPatch(env, `asset_targets?symbol=eq.${encodeURIComponent(symbol)}`, patch);
-  } else {
-    await supaPost(env, "asset_targets", { symbol, ...patch });
-  }
-  return jsonResponse({ ok: true });
 }
 
-async function handleTodos(env, request) {
-  if (request.method === "DELETE") {
-    const id = new URL(request.url).searchParams.get("id");
-    if (!id) return jsonResponse({ ok: false, error: "Missing id" }, 400);
-    await supaDelete(env, `todos?id=eq.${encodeURIComponent(id)}`);
-    return jsonResponse({ ok: true });
+async function syncNewsBatch(sb, env, targetSymbol, batchIndex = 0, limit = 12) {
+  const query = targetSymbol
+    ? `${sb.url}/rest/v1/assets?symbol=eq.${encodeURIComponent(targetSymbol)}&limit=1`
+    : `${sb.url}/rest/v1/assets?is_active=eq.true&order=symbol.asc`;
+  const allAssets = await safeJson(await fetch(query, { headers: sb.headers }), []);
+  const start = targetSymbol ? 0 : batchIndex * limit;
+  const assets = targetSymbol ? allAssets : allAssets.slice(start, start + limit);
+
+  const rows = [];
+  const today = new Date().toISOString().slice(0, 10);
+  const weekAgo = new Date(Date.now() - 14 * 86400000).toISOString().slice(0, 10);
+
+  for (const asset of Array.isArray(assets) ? assets : []) {
+    if (env.FINNHUB_API_KEY && asset.quote_provider === "finnhub") {
+      try {
+        const res = await fetch(
+          `https://finnhub.io/api/v1/company-news?symbol=${encodeURIComponent(asset.provider_symbol || asset.symbol)}&from=${weekAgo}&to=${today}&token=${encodeURIComponent(env.FINNHUB_API_KEY)}`
+        );
+        const list = await safeJson(res, []);
+        for (const item of (Array.isArray(list) ? list : []).slice(0, 3)) {
+          if (!item.headline) continue;
+          rows.push({
+            symbol: asset.symbol,
+            dedup_key: `${asset.symbol}-${hashString(String(item.headline))}`,
+            published_at: item.datetime ? new Date(item.datetime * 1000).toISOString() : new Date().toISOString(),
+            headline: String(item.headline).slice(0, 260),
+            sentiment: "NEUTRAL",
+            source: item.source || "Finnhub",
+            url: item.url || null,
+          });
+        }
+      } catch {}
+    }
   }
-  const body = await request.json();
-  if (body.id) {
-    await supaPatch(env, `todos?id=eq.${encodeURIComponent(body.id)}`, { is_done: Boolean(body.is_done) });
-    return jsonResponse({ ok: true });
+
+  if (rows.length) {
+    await fetch(`${sb.url}/rest/v1/news_events?on_conflict=dedup_key`, {
+      method: "POST",
+      headers: { ...sb.headers, Prefer: "resolution=ignore-duplicates,return=minimal" },
+      body: JSON.stringify(rows),
+    });
   }
-  await supaPost(env, "todos", {
-    symbol: body.symbol || null,
-    title: body.title,
-    category: body.category || "PRUEFEN",
-    is_done: false,
+
+  return {
+    ok: true,
+    batch: batchIndex,
+    total: allAssets.length,
+    syncedCount: rows.length,
+    hasMore: !targetSymbol && start + limit < allAssets.length,
+  };
+}
+
+async function broadcastAlertNotification(sb, env, payload) {
+  let sentWebPush = 0;
+  let pruned = 0;
+  let failed = 0;
+  const errors = [];
+
+  if (!hasVapidConfig(env)) {
+    return { sentWebPush, pruned, failed, errors: ["VAPID-Secrets fehlen im Worker."] };
+  }
+
+  const subsRes = await fetch(`${sb.url}/rest/v1/push_subscriptions?select=*`, {
+    headers: sb.headers,
   });
-  return jsonResponse({ ok: true });
+  const subs = await safeJson(subsRes, []);
+
+  for (const sub of Array.isArray(subs) ? subs : []) {
+    if (sub.is_active === false || !sub.endpoint || !sub.p256dh || !sub.auth) continue;
+    try {
+      const pushReq = await buildPushPayload(
+        {
+          data: JSON.stringify(payload),
+          options: {
+            ttl: 3600,
+            urgency: "high",
+            topic: String(payload.tag || "portfolio").slice(0, 32).replace(/[^a-zA-Z0-9_-]/g, "_"),
+          },
+        },
+        { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+        {
+          subject: env.VAPID_SUBJECT,
+          publicKey: env.VAPID_PUBLIC_KEY,
+          privateKey: env.VAPID_PRIVATE_KEY,
+        }
+      );
+
+      const resp = await fetch(sub.endpoint, pushReq);
+      if (resp.status >= 200 && resp.status < 300) {
+        sentWebPush++;
+      } else if (resp.status === 404 || resp.status === 410) {
+        await fetch(`${sb.url}/rest/v1/push_subscriptions?endpoint=eq.${encodeURIComponent(sub.endpoint)}`, {
+          method: "DELETE",
+          headers: sb.headers,
+        });
+        pruned++;
+      } else {
+        failed++;
+        errors.push(`HTTP ${resp.status}`);
+      }
+    } catch (err) {
+      failed++;
+      errors.push(err?.message || "Push-Fehler");
+    }
+  }
+
+  return { sentWebPush, pruned, failed, errors };
+}
+
+async function evaluateAndSendBackgroundAlerts(sb, env) {
+  const [assetsRes, targetsRes, snapsRes, logsRes] = await Promise.all([
+    fetch(`${sb.url}/rest/v1/assets?is_active=eq.true&alert_enabled=eq.true`, { headers: sb.headers }),
+    fetch(`${sb.url}/rest/v1/asset_targets?select=*`, { headers: sb.headers }),
+    fetch(`${sb.url}/rest/v1/price_snapshots?select=symbol,price,currency,fetched_at&order=fetched_at.desc&limit=400`, {
+      headers: sb.headers,
+    }),
+    fetch(`${sb.url}/rest/v1/alert_dispatch_log?select=dedup_key,sent_at&order=sent_at.desc&limit=200`, {
+      headers: sb.headers,
+    }),
+  ]);
+
+  const [assets, targets, snaps, logs] = await Promise.all([
+    safeJson(assetsRes, []),
+    safeJson(targetsRes, []),
+    safeJson(snapsRes, []),
+    safeJson(logsRes, []),
+  ]);
+  if (!Array.isArray(assets) || !assets.length) return [];
+
+  const targetMap = new Map((Array.isArray(targets) ? targets : []).map((t) => [t.symbol, t]));
+  const snapMap = new Map();
+  for (const s of Array.isArray(snaps) ? snaps : []) {
+    if (!snapMap.has(s.symbol)) snapMap.set(s.symbol, s);
+  }
+  const logMap = new Map((Array.isArray(logs) ? logs : []).map((l) => [l.dedup_key, Date.parse(l.sent_at)]));
+
+  const fxSnap = snapMap.get("USDEUR");
+  const usdToEur = fxSnap && toNum(fxSnap.price) > 0.5 ? toNum(fxSnap.price) : 0.93;
+  const nowMs = Date.now();
+  const triggered = [];
+
+  for (const asset of assets) {
+    const snap = snapMap.get(asset.symbol);
+    if (!snap) continue;
+    const rawPx = toNum(snap.price);
+    if (rawPx === null || rawPx <= 0) continue;
+
+    const priceEur = Number((rawPx * currencyFactor(snap.currency || asset.currency, usdToEur)).toFixed(2));
+    const target = targetMap.get(asset.symbol) || {};
+
+    const evalRes = evaluatePositionStatus({
+      priceEur,
+      buyTargetEur: toNum(target.buy_target_eur),
+      sellTargetEur: toNum(target.sell_target_eur),
+      entryPriceEur: toNum(asset.entry_price_eur),
+      riskFloorEur: toNum(asset.risk_floor_eur),
+    });
+
+    if (!["KAUFEN", "VERKAUFEN", "RISIKO"].includes(evalRes.status)) continue;
+
+    const dedupKey = `${asset.symbol}:${evalRes.status}`;
+    const lastSent = logMap.get(dedupKey) || 0;
+    if (nowMs - lastSent < ALERT_COOLDOWN_MS) continue;
+
+    const payload = {
+      title: `${evalRes.status}: ${asset.name} (${asset.symbol})`,
+      body: `Kurs ${priceEur.toFixed(2)} € · ${evalRes.positionText}`,
+      url: `./#${encodeURIComponent(asset.symbol)}`,
+      tag: dedupKey,
+    };
+
+    const stats = await broadcastAlertNotification(sb, env, payload);
+    if (stats.sentWebPush > 0) {
+      await fetch(`${sb.url}/rest/v1/alert_dispatch_log?on_conflict=dedup_key`, {
+        method: "POST",
+        headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify([
+          {
+            dedup_key: dedupKey,
+            symbol: asset.symbol,
+            signal_code: evalRes.status,
+            channel: "webpush",
+            price_eur: priceEur,
+            sent_at: new Date().toISOString(),
+          },
+        ]),
+      }).catch(() => {});
+      triggered.push({ symbol: asset.symbol, status: evalRes.status, priceEur });
+    }
+  }
+  return triggered;
+}
+
+function getTradingSessionHint() {
+  const now = new Date();
+  const h = Number(new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", hour12: false }).format(now));
+  const m = Number(new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", minute: "2-digit" }).format(now));
+  const t = h * 60 + m;
+  if (t >= 930 && t <= 1050) return "US + Xetra offen (engster Spread)";
+  if (t > 1050 && t <= 1320) return "US offen / DE-Späthandel";
+  if (t >= 450 && t < 930) return "Nur EU-Handel (abgeleiteter US-Kurs)";
+  return "Außerhalb Kernhandelszeit";
+}
+
+function hashString(str) {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) - h + str.charCodeAt(i)) | 0;
+  return Math.abs(h).toString(36);
+}
+
+function clampInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.min(Math.max(Math.trunc(n), min), max) : fallback;
 }
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
+
     const url = new URL(request.url);
     const p = url.pathname;
 
@@ -417,43 +460,407 @@ export default {
       if (request.method === "GET" && p === "/push-config") {
         return jsonResponse({
           ok: true,
+          webPushEnabled: hasVapidConfig(env),
           vapidPublicKey: env.VAPID_PUBLIC_KEY || null,
-          webPushEnabled: Boolean(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY),
-          ntfyFallbackEnabled: false,
+          ntfyFallbackEnabled: Boolean(env.NTFY_TOPIC),
         });
       }
-      if (request.method === "GET" && p === "/dashboard") return await handleDashboard(env);
-      if (request.method === "GET" && p === "/dual-quote") return await handleDualQuote(env, url);
-      if (request.method === "GET" && p === "/history") return await handleHistory(env, url);
-      if (request.method === "GET" && p === "/disruptors") {
-        const items = await supaGet(env, "disruptors?select=*&order=early_indicator_score.desc").catch(() => []);
-        return jsonResponse({ ok: true, items });
-      }
+
+      const sb = getSupabaseConfig(env);
+
       if (request.method === "POST" && (p === "/push-subscribe" || p === "/push/subscribe")) {
         const body = await request.json().catch(() => ({}));
-        await supaPost(env, "push_subscriptions", {
-          endpoint: body.subscription?.endpoint || body.endpoint || "",
-          payload: body,
-        }, "resolution=merge-duplicates,return=minimal").catch(() => {});
-        return jsonResponse({ ok: true });
+        const sub = body?.subscription || body;
+        const endpoint = String(sub?.endpoint || "").trim();
+        const p256dh = String(sub?.keys?.p256dh || "").trim();
+        const auth = String(sub?.keys?.auth || "").trim();
+
+        if (!endpoint.startsWith("https://") || !p256dh || !auth) {
+          return jsonResponse({ ok: false, error: "Ungültige Push-Subscription" }, 400);
+        }
+
+        if (body.oldEndpoint && body.oldEndpoint !== endpoint) {
+          await fetch(`${sb.url}/rest/v1/push_subscriptions?endpoint=eq.${encodeURIComponent(body.oldEndpoint)}`, {
+            method: "DELETE",
+            headers: sb.headers,
+          }).catch(() => {});
+        }
+
+        let res = await fetch(`${sb.url}/rest/v1/push_subscriptions?on_conflict=endpoint`, {
+          method: "POST",
+          headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+          body: JSON.stringify([
+            {
+              endpoint,
+              p256dh,
+              auth,
+              user_agent: (request.headers.get("User-Agent") || "").slice(0, 220),
+              is_active: true,
+              last_seen_at: new Date().toISOString(),
+            },
+          ]),
+        });
+
+        if (!res.ok) {
+          res = await fetch(`${sb.url}/rest/v1/push_subscriptions?on_conflict=endpoint`, {
+            method: "POST",
+            headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+            body: JSON.stringify([{ endpoint, p256dh, auth }]),
+          });
+        }
+
+        if (!res.ok) {
+          return jsonResponse({ ok: false, error: `Supabase push_subscriptions: ${await res.text()}` }, 500);
+        }
+        return jsonResponse({ ok: true, message: "Push-Abo gespeichert" });
       }
+
       if (request.method === "POST" && (p === "/push-test" || p === "/push/test")) {
-        return jsonResponse({ ok: true, sentWebPush: 0, failed: 0, note: "Push-Route aktiv" });
+        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
+        const stats = await broadcastAlertNotification(sb, env, {
+          title: "Portfolio-Test-Alarm",
+          body: "Hintergrund-Push ist aktiv und erreicht dein Handy.",
+          url: "./",
+          tag: "portfolio-test",
+        });
+        return jsonResponse({ ok: true, ...stats });
       }
-      if (request.method === "POST" && p === "/sync-quotes") return await handleSyncQuotes(env, url);
-      if (request.method === "POST" && p === "/sync-news") return await handleSyncNews(env);
-      if (request.method === "POST" && p === "/toggle-owned") return await handleToggleOwned(env, request);
-      if (request.method === "POST" && p === "/targets") return await handleTargets(env, request);
-      if ((request.method === "POST" || request.method === "DELETE") && p === "/todos") {
-        return await handleTodos(env, request);
+
+      if (request.method === "GET" && p === "/dashboard") {
+        const [assetsRes, targetsRes, reportsRes, snapsRes, newsRes, todosRes] = await Promise.all([
+          fetch(`${sb.url}/rest/v1/assets?is_active=eq.true&order=symbol.asc`, { headers: sb.headers }),
+          fetch(`${sb.url}/rest/v1/asset_targets?select=*`, { headers: sb.headers }),
+          fetch(`${sb.url}/rest/v1/financial_reports?select=*`, { headers: sb.headers }),
+          fetch(`${sb.url}/rest/v1/price_snapshots?select=symbol,price,currency,source,fetched_at&order=fetched_at.desc&limit=600`, {
+            headers: sb.headers,
+          }),
+          fetch(`${sb.url}/rest/v1/news_events?select=*&order=published_at.desc&limit=300`, { headers: sb.headers }),
+          fetch(`${sb.url}/rest/v1/depot_todos?select=*&order=is_done.asc,due_date.asc.nullslast,created_at.desc`, {
+            headers: sb.headers,
+          }),
+        ]);
+
+        if (!assetsRes.ok) {
+          return jsonResponse({ ok: false, error: `Supabase assets: ${await assetsRes.text()}` }, 500);
+        }
+
+        const [assets, targets, reports, snaps, news, todos] = await Promise.all([
+          safeJson(assetsRes, []),
+          safeJson(targetsRes, []),
+          safeJson(reportsRes, []),
+          safeJson(snapsRes, []),
+          safeJson(newsRes, []),
+          safeJson(todosRes, []),
+        ]);
+
+        const targetMap = new Map((Array.isArray(targets) ? targets : []).map((t) => [t.symbol, t]));
+        const reportMap = new Map((Array.isArray(reports) ? reports : []).map((r) => [r.symbol, r]));
+        const latestSnapMap = new Map();
+        for (const s of Array.isArray(snaps) ? snaps : []) {
+          if (!latestSnapMap.has(s.symbol)) latestSnapMap.set(s.symbol, s);
+        }
+
+        const fxObj = latestSnapMap.get("USDEUR");
+        const usdToEur = fxObj && toNum(fxObj.price) > 0.5 ? toNum(fxObj.price) : 0.93;
+
+        const items = (Array.isArray(assets) ? assets : []).map((asset) => {
+          const snap = latestSnapMap.get(asset.symbol) || null;
+          const target = targetMap.get(asset.symbol) || null;
+          const report = reportMap.get(asset.symbol) || null;
+
+          const rawPrice = snap ? toNum(snap.price) : null;
+          const rawCurrency = snap?.currency || asset.currency || "USD";
+          const factor = currencyFactor(rawCurrency, usdToEur);
+          const priceEur = rawPrice !== null && rawPrice > 0 ? Number((rawPrice * factor).toFixed(2)) : null;
+
+          const buyTargetEur = toNum(target?.buy_target_eur);
+          const sellTargetEur = toNum(target?.sell_target_eur);
+          const entryPriceEur = toNum(asset.entry_price_eur);
+          const riskFloorEur = toNum(asset.risk_floor_eur);
+
+          const evalRes = evaluatePositionStatus({
+            priceEur,
+            buyTargetEur,
+            sellTargetEur,
+            entryPriceEur,
+            riskFloorEur,
+          });
+
+          const w52LowRaw = toNum(asset.week52_low);
+          const w52HighRaw = toNum(asset.week52_high);
+          const w52LowEur = w52LowRaw !== null ? Number((w52LowRaw * factor).toFixed(2)) : null;
+          const w52HighEur = w52HighRaw !== null ? Number((w52HighRaw * factor).toFixed(2)) : null;
+          const w52PosPct =
+            priceEur !== null && w52LowEur !== null && w52HighEur !== null && w52HighEur > w52LowEur
+              ? Number((((priceEur - w52LowEur) / (w52HighEur - w52LowEur)) * 100).toFixed(1))
+              : null;
+
+          return {
+            ...asset,
+            latest_price: rawPrice,
+            latest_currency: rawCurrency,
+            price_eur: priceEur,
+            price_source: snap?.source || null,
+            price_fetched_at: snap?.fetched_at || null,
+            buy_target_eur: buyTargetEur,
+            sell_target_eur: sellTargetEur,
+            entry_price_eur: entryPriceEur,
+            risk_floor_eur: riskFloorEur,
+            target_note: target?.target_note || null,
+            action_status: evalRes.status,
+            position_text: evalRes.positionText,
+            week52_low_eur: w52LowEur,
+            week52_high_eur: w52HighEur,
+            week52_pos_pct: w52PosPct,
+            report: report || null,
+          };
+        });
+
+        return jsonResponse({
+          ok: true,
+          fx: { usd_to_eur: Number(usdToEur.toFixed(4)), updated_at: fxObj?.fetched_at || null },
+          counts: {
+            total: items.length,
+            owned: items.filter((i) => i.is_owned).length,
+            buy: items.filter((i) => i.action_status === "KAUFEN").length,
+            hold: items.filter((i) => i.action_status === "HALTEN").length,
+            sell: items.filter((i) => i.action_status === "VERKAUFEN").length,
+            risk: items.filter((i) => i.action_status === "RISIKO").length,
+          },
+          items,
+          news: Array.isArray(news) ? news : [],
+          todos: Array.isArray(todos) ? todos : [],
+        });
       }
-      return jsonResponse({ ok: false, error: "Not found" }, 404);
+
+      if (request.method === "POST" && p === "/toggle-owned") {
+        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
+        const body = await request.json();
+        const symbol = String(body.symbol || "").trim();
+        if (!symbol) return jsonResponse({ ok: false, error: "symbol fehlt" }, 400);
+
+        const patch = { owned_updated_at: new Date().toISOString() };
+        if (typeof body.is_owned === "boolean") patch.is_owned = body.is_owned;
+        if (typeof body.alert_enabled === "boolean") patch.alert_enabled = body.alert_enabled;
+        if (body.entry_price_eur !== undefined) patch.entry_price_eur = toNum(body.entry_price_eur);
+        if (body.risk_floor_eur !== undefined) patch.risk_floor_eur = toNum(body.risk_floor_eur);
+
+        const res = await fetch(`${sb.url}/rest/v1/assets?symbol=eq.${encodeURIComponent(symbol)}`, {
+          method: "PATCH",
+          headers: { ...sb.headers, Prefer: "return=representation" },
+          body: JSON.stringify(patch),
+        });
+        if (!res.ok) {
+          return jsonResponse({ ok: false, error: `Supabase assets PATCH: ${await res.text()}` }, res.status);
+        }
+        return jsonResponse({ ok: true, data: await safeJson(res, null) });
+      }
+
+      if (request.method === "POST" && p === "/targets") {
+        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
+        const body = await request.json();
+        const symbol = String(body.symbol || "").trim();
+        if (!symbol) return jsonResponse({ ok: false, error: "symbol fehlt" }, 400);
+
+        const res = await fetch(`${sb.url}/rest/v1/asset_targets?on_conflict=symbol`, {
+          method: "POST",
+          headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+          body: JSON.stringify([
+            {
+              symbol,
+              buy_target_eur: toNum(body.buy_target_eur),
+              sell_target_eur: toNum(body.sell_target_eur),
+              target_note: body.target_note ? String(body.target_note).slice(0, 300) : null,
+              updated_at: new Date().toISOString(),
+            },
+          ]),
+        });
+        if (!res.ok) {
+          return jsonResponse({ ok: false, error: `Supabase asset_targets: ${await res.text()}` }, res.status);
+        }
+        return jsonResponse({ ok: true, saved: await safeJson(res, null) });
+      }
+
+      if (request.method === "GET" && p === "/todos") {
+        const res = await fetch(
+          `${sb.url}/rest/v1/depot_todos?select=*&order=is_done.asc,due_date.asc.nullslast,created_at.desc`,
+          { headers: sb.headers }
+        );
+        return jsonResponse({ ok: res.ok, items: await safeJson(res, []) }, res.ok ? 200 : res.status);
+      }
+
+      if (request.method === "POST" && p === "/todos") {
+        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
+        const body = await request.json();
+        if (body.id && typeof body.is_done === "boolean") {
+          const res = await fetch(`${sb.url}/rest/v1/depot_todos?id=eq.${encodeURIComponent(body.id)}`, {
+            method: "PATCH",
+            headers: { ...sb.headers, Prefer: "return=representation" },
+            body: JSON.stringify({ is_done: body.is_done, updated_at: new Date().toISOString() }),
+          });
+          return jsonResponse({ ok: res.ok, data: await safeJson(res, null) }, res.ok ? 200 : res.status);
+        }
+
+        const title = String(body.title || "").trim();
+        if (title.length < 2) return jsonResponse({ ok: false, error: "Titel zu kurz" }, 400);
+        const res = await fetch(`${sb.url}/rest/v1/depot_todos`, {
+          method: "POST",
+          headers: { ...sb.headers, Prefer: "return=representation" },
+          body: JSON.stringify([
+            {
+              symbol: body.symbol ? String(body.symbol).trim() : null,
+              title: title.slice(0, 240),
+              category: ["KAUFEN", "VERKAUFEN", "RISIKO", "PRUEFEN"].includes(body.category) ? body.category : "PRUEFEN",
+              due_date: body.due_date || null,
+            },
+          ]),
+        });
+        return jsonResponse({ ok: res.ok, data: await safeJson(res, null) }, res.ok ? 201 : res.status);
+      }
+
+      if (request.method === "DELETE" && p === "/todos") {
+        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
+        const id = url.searchParams.get("id");
+        if (!id) return jsonResponse({ ok: false, error: "id fehlt" }, 400);
+        const res = await fetch(`${sb.url}/rest/v1/depot_todos?id=eq.${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: sb.headers,
+        });
+        return jsonResponse({ ok: res.ok }, res.ok ? 200 : res.status);
+      }
+
+      if (request.method === "GET" && p === "/dual-quote") {
+        const sym = (url.searchParams.get("symbol") || "").trim();
+        const assets = await safeJson(
+          await fetch(`${sb.url}/rest/v1/assets?symbol=eq.${encodeURIComponent(sym)}&limit=1`, { headers: sb.headers }),
+          []
+        );
+        const asset = assets?.[0];
+        if (!asset) return jsonResponse({ ok: false, error: "Nicht gefunden" }, 404);
+
+        const [fxObj, usQuote, euQuote] = await Promise.all([
+          fetchUsdEurFx(),
+          fetchAssetQuote(asset, env),
+          fetchYahooQuote(asset.eu_provider_symbol || (sym.endsWith(".DE") ? sym : null), "EUR"),
+        ]);
+        const usdToEur = fxObj?.rate || 0.93;
+        const usInEur = usQuote ? Number((usQuote.price * currencyFactor(usQuote.currency, usdToEur)).toFixed(2)) : null;
+
+        return jsonResponse({
+          ok: true,
+          symbol: sym,
+          fx: { usd_to_eur: usdToEur, source: fxObj?.source || "fallback" },
+          sessionHint: getTradingSessionHint(),
+          usQuote: usQuote ? { ...usQuote, price_eur: usInEur } : null,
+          euQuote: euQuote ? { ...euQuote, price_eur: euQuote.price } : null,
+        });
+      }
+
+      if (request.method === "GET" && p === "/disruptors") {
+        const [assetsRes, metricsRes] = await Promise.all([
+          fetch(`${sb.url}/rest/v1/assets?strategy_bucket=eq.DISRUPTOR&order=symbol.asc`, { headers: sb.headers }),
+          fetch(`${sb.url}/rest/v1/disruptor_metrics?select=*&order=early_indicator_score.desc`, { headers: sb.headers }),
+        ]);
+        const [assets, metrics] = await Promise.all([safeJson(assetsRes, []), safeJson(metricsRes, [])]);
+        const map = new Map((Array.isArray(assets) ? assets : []).map((a) => [a.symbol, a]));
+        return jsonResponse({
+          ok: true,
+          items: (Array.isArray(metrics) ? metrics : []).map((m) => ({ ...m, asset: map.get(m.symbol) || null })),
+        });
+      }
+
+      if ((request.method === "GET" || request.method === "POST") && p === "/sync-quotes") {
+        const batch = clampInt(url.searchParams.get("batch"), 0, 0, 20);
+        const limit = clampInt(url.searchParams.get("limit"), 10, 1, 15);
+        const result = await syncBatchQuotes(sb, env, batch, limit);
+        const alerts = !result.hasMore ? await evaluateAndSendBackgroundAlerts(sb, env) : [];
+        return jsonResponse({ ...result, alertsTriggered: alerts });
+      }
+
+      if ((request.method === "GET" || request.method === "POST") && p === "/sync-news") {
+        const sym = (url.searchParams.get("symbol") || "").trim();
+        const batch = clampInt(url.searchParams.get("batch"), 0, 0, 20);
+        const limit = clampInt(url.searchParams.get("limit"), 12, 1, 20);
+        const result = await syncNewsBatch(sb, env, sym, batch, limit);
+        return jsonResponse(result);
+      }
+
+      if (request.method === "GET" && p === "/history") {
+        const sym = (url.searchParams.get("symbol") || "").trim();
+        const rangeKey = (url.searchParams.get("range") || "1y").toLowerCase();
+        const assets = await safeJson(
+          await fetch(`${sb.url}/rest/v1/assets?symbol=eq.${encodeURIComponent(sym)}&limit=1`, { headers: sb.headers }),
+          []
+        );
+        const asset = assets?.[0];
+        if (!asset) return jsonResponse({ ok: false, error: "Nicht gefunden" }, 404);
+
+        const ySym = asset.quote_provider === "finnhub_crypto" ? `${asset.symbol}-USD` : asset.provider_symbol || asset.symbol;
+        const rangeMap = {
+          "1d": { range: "1d", interval: "5m" },
+          "1w": { range: "5d", interval: "30m" },
+          "1y": { range: "1y", interval: "1d" },
+          max: { range: "max", interval: "1wk" },
+        };
+        const cfg = rangeMap[rangeKey] || rangeMap["1y"];
+
+        const yRes = await fetch(
+          `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?range=${cfg.range}&interval=${cfg.interval}`,
+          { headers: { "User-Agent": "Mozilla/5.0" } }
+        );
+        const yData = await yRes.json();
+        const result = yData?.chart?.result?.[0];
+        if (!yRes.ok || !result?.timestamp) {
+          return jsonResponse({ ok: false, error: "Keine Historie verfügbar" }, 502);
+        }
+
+        const adj = result.indicators?.adjclose?.[0]?.adjclose;
+        const closes = result.indicators?.quote?.[0]?.close || [];
+        const series = [];
+        for (let i = 0; i < result.timestamp.length; i++) {
+          const c = toNum(adj?.[i] ?? closes[i]);
+          if (c !== null && c > 0) {
+            const d = new Date(result.timestamp[i] * 1000);
+            const label =
+              rangeKey === "1d"
+                ? d.toLocaleTimeString("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit" })
+                : rangeKey === "1w"
+                ? d.toLocaleString("de-DE", { timeZone: "Europe/Berlin", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+                : d.toISOString().slice(0, 10);
+            series.push({
+              ts: result.timestamp[i],
+              date: label,
+              close: Number(c.toFixed(4)),
+            });
+          }
+        }
+        return jsonResponse({
+          ok: true,
+          symbol: sym,
+          range: rangeKey,
+          currency: result.meta?.currency || asset.currency || "USD",
+          series,
+        });
+      }
+
+      return jsonResponse({ ok: false, error: `Not found: ${p}` }, 404);
     } catch (err) {
-      return jsonResponse({ ok: false, error: err?.message || "Internal worker error" }, 500);
+      return jsonResponse({ ok: false, error: err?.message || "Interner Fehler" }, 500);
     }
   },
 
-  async scheduled(_event, env, ctx) {
-    ctx.waitUntil(handleSyncQuotes(env, new URL("https://local/sync-quotes?batch=0&limit=15")).catch(() => {}));
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        const sb = getSupabaseConfig(env);
+        const now = new Date(event.scheduledTime || Date.now());
+        const slot = Math.floor(now.getUTCMinutes() / 15) % 4;
+        await syncBatchQuotes(sb, env, slot, 12);
+        if (now.getUTCMinutes() === 0) {
+          await syncNewsBatch(sb, env, "", 0, 15);
+        }
+        await evaluateAndSendBackgroundAlerts(sb, env);
+      })()
+    );
   },
 };
