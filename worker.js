@@ -124,6 +124,7 @@ async function fetchUsdEurFx() {
 function currencyFactor(currency, usdToEur) {
   const c = String(currency || "USD").toUpperCase();
   if (c === "EUR") return 1;
+  if (c === "DKK") return usdToEur * 0.134;
   if (c === "HKD") return usdToEur / 7.78;
   if (c === "GBP") return usdToEur * 1.27;
   if (c === "CHF") return usdToEur * 1.13;
@@ -155,7 +156,10 @@ async function fetchAssetQuote(asset, env) {
   const provSym = asset.provider_symbol || asset.symbol;
   const isCrypto = asset.quote_provider === "finnhub_crypto";
   const isEuropean =
-    String(provSym).includes(".DE") || String(provSym).includes(".F") || String(provSym).includes(".HK");
+    String(provSym).includes(".DE") ||
+    String(provSym).includes(".F") ||
+    String(provSym).includes(".HK") ||
+    String(provSym).includes(".CO");
 
   if (!isEuropean && env.FINNHUB_API_KEY && (asset.quote_provider === "finnhub" || isCrypto)) {
     try {
@@ -504,7 +508,7 @@ export default {
             name: item.longname || item.shortname || item.symbol,
             exchange: item.exchDisp || item.exchange || "",
             type: item.quoteType,
-            currency: String(item.symbol).endsWith(".DE") ? "EUR" : "USD",
+            currency: String(item.symbol).endsWith(".DE") ? "EUR" : String(item.symbol).endsWith(".CO") ? "DKK" : "USD",
           }));
         return jsonResponse({ ok: true, results });
       }
@@ -519,12 +523,14 @@ export default {
         const name = String(body.name || symbol).trim();
         if (!symbol) return jsonResponse({ ok: false, error: "Symbol fehlt" }, 400);
 
+        const defaultCurrency = symbol.endsWith(".DE") ? "EUR" : symbol.endsWith(".CO") ? "DKK" : "USD";
         const row = {
           symbol,
           name: name.slice(0, 120),
+          category: body.category ? String(body.category).trim().toUpperCase() : "SONSTIGE",
           wkn: body.wkn ? String(body.wkn).trim().toUpperCase() : null,
           isin: body.isin ? String(body.isin).trim().toUpperCase() : null,
-          currency: String(body.currency || (symbol.endsWith(".DE") ? "EUR" : "USD")).toUpperCase(),
+          currency: String(body.currency || defaultCurrency).toUpperCase(),
           quote_provider: "yahoo",
           provider_symbol: symbol,
           is_active: true,
