@@ -1,11 +1,12 @@
 import { buildPushPayload } from "@block65/webcrypto-web-push";
 
 const ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_PROFILE = "default";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Pin",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Pin, X-Profile-Id",
 };
 
 function jsonResponse(payload, status = 200) {
@@ -22,6 +23,24 @@ function toNum(v) {
   if (v === null || v === undefined || v === "") return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
+}
+
+function sanitizeProfileId(raw) {
+  const cleaned = String(raw || DEFAULT_PROFILE)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "")
+    .slice(0, 40);
+  return cleaned || DEFAULT_PROFILE;
+}
+
+function getProfileId(request, url, body = null) {
+  return sanitizeProfileId(
+    body?.profile_id ||
+      request.headers.get("X-Profile-Id") ||
+      url.searchParams.get("profile") ||
+      DEFAULT_PROFILE
+  );
 }
 
 function getSupabaseConfig(env) {
@@ -342,8 +361,9 @@ async function broadcastAlertNotification(sb, env, payload) {
 }
 
 async function evaluateAndSendBackgroundAlerts(sb, env) {
-  const [assetsRes, targetsRes, snapsRes, logsRes] = await Promise.all([
-    fetch(`${sb.url}/rest/v1/assets?is_active=eq.true&alert_enabled=eq.true`, { headers: sb.headers }),
+  const [assetsRes, posRes, targetsRes, snapsRes, logsRes] = await Promise.all([
+    fetch(`${sb.url}/rest/v1/assets?is_active=eq.true`, { headers: sb.headers }),
+    fetch(`${sb.url}/rest/v1/user_positions?alert_enabled=eq.true`, { headers: sb.headers }),
     fetch(`${sb.url}/rest/v1/asset_targets?select=*`, { headers: sb.headers }),
     fetch(`${sb.url}/rest/v1/price_snapshots?select=symbol,price,currency,fetched_at&order=fetched_at.desc&limit=400`, {
       headers: sb.headers,
@@ -353,14 +373,16 @@ async function evaluateAndSendBackgroundAlerts(sb, env) {
     }),
   ]);
 
-  const [assets, targets, snaps, logs] = await Promise.all([
+  const [assets, userPos, targets, snaps, logs] = await Promise.all([
     safeJson(assetsRes, []),
+    safeJson(posRes, []),
     safeJson(targetsRes, []),
     safeJson(snapsRes, []),
     safeJson(logsRes, []),
   ]);
   if (!Array.isArray(assets) || !assets.length) return [];
 
+  const assetMap = new Map(assets.map((a) => [a.symbol, a]));
   const targetMap = new Map((Array.isArray(targets) ? targets : []).map((t) => [t.symbol, t]));
   const snapMap = new Map();
   for (const s of Array.isArray(snaps) ? snaps : []) {
@@ -373,33 +395,34 @@ async function evaluateAndSendBackgroundAlerts(sb, env) {
   const nowMs = Date.now();
   const triggered = [];
 
-  for (const asset of assets) {
-    const snap = snapMap.get(asset.symbol);
-    if (!snap) continue;
+  for (const pos of Array.isArray(userPos) ? userPos : []) {
+    const asset = assetMap.get(pos.symbol);
+    const snap = snapMap.get(pos.symbol);
+    if (!asset || !snap) continue;
     const rawPx = toNum(snap.price);
     if (rawPx === null || rawPx <= 0) continue;
 
     const priceEur = Number((rawPx * currencyFactor(snap.currency || asset.currency, usdToEur)).toFixed(2));
-    const target = targetMap.get(asset.symbol) || {};
+    const target = targetMap.get(pos.symbol) || {};
 
     const evalRes = evaluatePositionStatus({
       priceEur,
-      buyTargetEur: toNum(target.buy_target_eur),
-      sellTargetEur: toNum(target.sell_target_eur),
-      entryPriceEur: toNum(asset.entry_price_eur),
-      riskFloorEur: toNum(asset.risk_floor_eur),
+      buyTargetEur: toNum(pos.buy_target_eur ?? target.buy_target_eur),
+      sellTargetEur: toNum(pos.sell_target_eur ?? target.sell_target_eur),
+      entryPriceEur: toNum(pos.entry_price_eur ?? asset.entry_price_eur),
+      riskFloorEur: toNum(pos.risk_floor_eur ?? asset.risk_floor_eur),
     });
 
     if (!["KAUFEN", "VERKAUFEN", "RISIKO"].includes(evalRes.status)) continue;
 
-    const dedupKey = `${asset.symbol}:${evalRes.status}`;
+    const dedupKey = `${pos.profile_id || DEFAULT_PROFILE}:${pos.symbol}:${evalRes.status}`;
     const lastSent = logMap.get(dedupKey) || 0;
     if (nowMs - lastSent < ALERT_COOLDOWN_MS) continue;
 
     const payload = {
       title: `${evalRes.status}: ${asset.name} (${asset.symbol})`,
-      body: `Kurs ${priceEur.toFixed(2)} € · ${evalRes.positionText}`,
-      url: `./#${encodeURIComponent(asset.symbol)}`,
+      body: `[${pos.profile_id}] Kurs ${priceEur.toFixed(2)} € · ${evalRes.positionText}`,
+      url: `./?profile=${encodeURIComponent(pos.profile_id || DEFAULT_PROFILE)}#${encodeURIComponent(asset.symbol)}`,
       tag: dedupKey,
     };
 
@@ -419,7 +442,7 @@ async function evaluateAndSendBackgroundAlerts(sb, env) {
           },
         ]),
       }).catch(() => {});
-      triggered.push({ symbol: asset.symbol, status: evalRes.status, priceEur });
+      triggered.push({ profile: pos.profile_id, symbol: asset.symbol, status: evalRes.status, priceEur });
     }
   }
   return triggered;
@@ -466,7 +489,57 @@ export default {
         });
       }
 
+      if (request.method === "GET" && p === "/search-asset") {
+        const q = (url.searchParams.get("q") || "").trim();
+        if (q.length < 2) return jsonResponse({ ok: false, error: "Suchbegriff zu kurz" }, 400);
+        const yRes = await fetch(
+          `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=8&newsCount=0`,
+          { headers: { "User-Agent": "Mozilla/5.0" } }
+        );
+        const yData = await yRes.json().catch(() => ({}));
+        const results = (yData?.quotes || [])
+          .filter((item) => item.symbol && ["EQUITY", "ETF", "CRYPTOCURRENCY", "INDEX"].includes(item.quoteType))
+          .map((item) => ({
+            symbol: item.symbol,
+            name: item.longname || item.shortname || item.symbol,
+            exchange: item.exchDisp || item.exchange || "",
+            type: item.quoteType,
+            currency: String(item.symbol).endsWith(".DE") ? "EUR" : "USD",
+          }));
+        return jsonResponse({ ok: true, results });
+      }
+
       const sb = getSupabaseConfig(env);
+      const profileId = getProfileId(request, url);
+
+      if (request.method === "POST" && p === "/add-asset") {
+        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
+        const body = await request.json().catch(() => ({}));
+        const symbol = String(body.symbol || "").trim().toUpperCase();
+        const name = String(body.name || symbol).trim();
+        if (!symbol) return jsonResponse({ ok: false, error: "Symbol fehlt" }, 400);
+
+        const row = {
+          symbol,
+          name: name.slice(0, 120),
+          wkn: body.wkn ? String(body.wkn).trim().toUpperCase() : null,
+          isin: body.isin ? String(body.isin).trim().toUpperCase() : null,
+          currency: String(body.currency || (symbol.endsWith(".DE") ? "EUR" : "USD")).toUpperCase(),
+          quote_provider: "yahoo",
+          provider_symbol: symbol,
+          is_active: true,
+        };
+
+        const res = await fetch(`${sb.url}/rest/v1/assets?on_conflict=symbol`, {
+          method: "POST",
+          headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+          body: JSON.stringify([row]),
+        });
+        if (!res.ok) {
+          return jsonResponse({ ok: false, error: `Supabase add-asset: ${await res.text()}` }, res.status);
+        }
+        return jsonResponse({ ok: true, asset: await safeJson(res, null) });
+      }
 
       if (request.method === "POST" && (p === "/push-subscribe" || p === "/push/subscribe")) {
         const body = await request.json().catch(() => ({}));
@@ -519,33 +592,36 @@ export default {
         if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
         const stats = await broadcastAlertNotification(sb, env, {
           title: "Portfolio-Test-Alarm",
-          body: "Hintergrund-Push ist aktiv und erreicht dein Handy.",
-          url: "./",
+          body: `Hintergrund-Push aktiv (Profil: ${profileId}).`,
+          url: `./?profile=${encodeURIComponent(profileId)}`,
           tag: "portfolio-test",
         });
         return jsonResponse({ ok: true, ...stats });
       }
 
       if (request.method === "GET" && p === "/dashboard") {
-        const [assetsRes, targetsRes, reportsRes, snapsRes, newsRes, todosRes] = await Promise.all([
+        const [assetsRes, posRes, targetsRes, reportsRes, snapsRes, newsRes, todosRes] = await Promise.all([
           fetch(`${sb.url}/rest/v1/assets?is_active=eq.true&order=symbol.asc`, { headers: sb.headers }),
+          fetch(`${sb.url}/rest/v1/user_positions?profile_id=eq.${encodeURIComponent(profileId)}`, { headers: sb.headers }),
           fetch(`${sb.url}/rest/v1/asset_targets?select=*`, { headers: sb.headers }),
           fetch(`${sb.url}/rest/v1/financial_reports?select=*`, { headers: sb.headers }),
           fetch(`${sb.url}/rest/v1/price_snapshots?select=symbol,price,currency,source,fetched_at&order=fetched_at.desc&limit=600`, {
             headers: sb.headers,
           }),
           fetch(`${sb.url}/rest/v1/news_events?select=*&order=published_at.desc&limit=300`, { headers: sb.headers }),
-          fetch(`${sb.url}/rest/v1/depot_todos?select=*&order=is_done.asc,due_date.asc.nullslast,created_at.desc`, {
-            headers: sb.headers,
-          }),
+          fetch(
+            `${sb.url}/rest/v1/depot_todos?profile_id=eq.${encodeURIComponent(profileId)}&select=*&order=is_done.asc,due_date.asc.nullslast,created_at.desc`,
+            { headers: sb.headers }
+          ),
         ]);
 
         if (!assetsRes.ok) {
           return jsonResponse({ ok: false, error: `Supabase assets: ${await assetsRes.text()}` }, 500);
         }
 
-        const [assets, targets, reports, snaps, news, todos] = await Promise.all([
+        const [assets, userPos, targets, reports, snaps, news, todos] = await Promise.all([
           safeJson(assetsRes, []),
+          safeJson(posRes, []),
           safeJson(targetsRes, []),
           safeJson(reportsRes, []),
           safeJson(snapsRes, []),
@@ -553,6 +629,7 @@ export default {
           safeJson(todosRes, []),
         ]);
 
+        const posMap = new Map((Array.isArray(userPos) ? userPos : []).map((u) => [u.symbol, u]));
         const targetMap = new Map((Array.isArray(targets) ? targets : []).map((t) => [t.symbol, t]));
         const reportMap = new Map((Array.isArray(reports) ? reports : []).map((r) => [r.symbol, r]));
         const latestSnapMap = new Map();
@@ -564,6 +641,7 @@ export default {
         const usdToEur = fxObj && toNum(fxObj.price) > 0.5 ? toNum(fxObj.price) : 0.93;
 
         const items = (Array.isArray(assets) ? assets : []).map((asset) => {
+          const pos = posMap.get(asset.symbol) || null;
           const snap = latestSnapMap.get(asset.symbol) || null;
           const target = targetMap.get(asset.symbol) || null;
           const report = reportMap.get(asset.symbol) || null;
@@ -573,10 +651,10 @@ export default {
           const factor = currencyFactor(rawCurrency, usdToEur);
           const priceEur = rawPrice !== null && rawPrice > 0 ? Number((rawPrice * factor).toFixed(2)) : null;
 
-          const buyTargetEur = toNum(target?.buy_target_eur);
-          const sellTargetEur = toNum(target?.sell_target_eur);
-          const entryPriceEur = toNum(asset.entry_price_eur);
-          const riskFloorEur = toNum(asset.risk_floor_eur);
+          const buyTargetEur = toNum(pos?.buy_target_eur ?? target?.buy_target_eur);
+          const sellTargetEur = toNum(pos?.sell_target_eur ?? target?.sell_target_eur);
+          const entryPriceEur = toNum(pos?.entry_price_eur ?? asset.entry_price_eur);
+          const riskFloorEur = toNum(pos?.risk_floor_eur ?? asset.risk_floor_eur);
 
           const evalRes = evaluatePositionStatus({
             priceEur,
@@ -597,6 +675,8 @@ export default {
 
           return {
             ...asset,
+            is_owned: Boolean(pos?.is_owned),
+            alert_enabled: Boolean(pos?.alert_enabled),
             latest_price: rawPrice,
             latest_currency: rawCurrency,
             price_eur: priceEur,
@@ -606,7 +686,7 @@ export default {
             sell_target_eur: sellTargetEur,
             entry_price_eur: entryPriceEur,
             risk_floor_eur: riskFloorEur,
-            target_note: target?.target_note || null,
+            target_note: pos?.target_note ?? target?.target_note ?? null,
             action_status: evalRes.status,
             position_text: evalRes.positionText,
             week52_low_eur: w52LowEur,
@@ -618,6 +698,7 @@ export default {
 
         return jsonResponse({
           ok: true,
+          profile_id: profileId,
           fx: { usd_to_eur: Number(usdToEur.toFixed(4)), updated_at: fxObj?.fetched_at || null },
           counts: {
             total: items.length,
@@ -638,20 +719,33 @@ export default {
         const body = await request.json();
         const symbol = String(body.symbol || "").trim();
         if (!symbol) return jsonResponse({ ok: false, error: "symbol fehlt" }, 400);
+        const pid = getProfileId(request, url, body);
 
-        const patch = { owned_updated_at: new Date().toISOString() };
-        if (typeof body.is_owned === "boolean") patch.is_owned = body.is_owned;
-        if (typeof body.alert_enabled === "boolean") patch.alert_enabled = body.alert_enabled;
-        if (body.entry_price_eur !== undefined) patch.entry_price_eur = toNum(body.entry_price_eur);
-        if (body.risk_floor_eur !== undefined) patch.risk_floor_eur = toNum(body.risk_floor_eur);
+        const existingRes = await fetch(
+          `${sb.url}/rest/v1/user_positions?profile_id=eq.${encodeURIComponent(pid)}&symbol=eq.${encodeURIComponent(symbol)}&limit=1`,
+          { headers: sb.headers }
+        );
+        const existing = (await safeJson(existingRes, []))?.[0] || {};
 
-        const res = await fetch(`${sb.url}/rest/v1/assets?symbol=eq.${encodeURIComponent(symbol)}`, {
-          method: "PATCH",
-          headers: { ...sb.headers, Prefer: "return=representation" },
-          body: JSON.stringify(patch),
+        const row = {
+          profile_id: pid,
+          symbol,
+          is_owned: typeof body.is_owned === "boolean" ? body.is_owned : Boolean(existing.is_owned),
+          alert_enabled: typeof body.alert_enabled === "boolean" ? body.alert_enabled : Boolean(existing.alert_enabled),
+          entry_price_eur: body.entry_price_eur !== undefined ? toNum(body.entry_price_eur) : existing.entry_price_eur ?? null,
+          risk_floor_eur: body.risk_floor_eur !== undefined ? toNum(body.risk_floor_eur) : existing.risk_floor_eur ?? null,
+          buy_target_eur: existing.buy_target_eur ?? null,
+          sell_target_eur: existing.sell_target_eur ?? null,
+          updated_at: new Date().toISOString(),
+        };
+
+        const res = await fetch(`${sb.url}/rest/v1/user_positions?on_conflict=profile_id,symbol`, {
+          method: "POST",
+          headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+          body: JSON.stringify([row]),
         });
         if (!res.ok) {
-          return jsonResponse({ ok: false, error: `Supabase assets PATCH: ${await res.text()}` }, res.status);
+          return jsonResponse({ ok: false, error: `Supabase user_positions: ${await res.text()}` }, res.status);
         }
         return jsonResponse({ ok: true, data: await safeJson(res, null) });
       }
@@ -661,29 +755,41 @@ export default {
         const body = await request.json();
         const symbol = String(body.symbol || "").trim();
         if (!symbol) return jsonResponse({ ok: false, error: "symbol fehlt" }, 400);
+        const pid = getProfileId(request, url, body);
 
-        const res = await fetch(`${sb.url}/rest/v1/asset_targets?on_conflict=symbol`, {
+        const existingRes = await fetch(
+          `${sb.url}/rest/v1/user_positions?profile_id=eq.${encodeURIComponent(pid)}&symbol=eq.${encodeURIComponent(symbol)}&limit=1`,
+          { headers: sb.headers }
+        );
+        const existing = (await safeJson(existingRes, []))?.[0] || {};
+
+        const row = {
+          profile_id: pid,
+          symbol,
+          is_owned: Boolean(existing.is_owned),
+          alert_enabled: Boolean(existing.alert_enabled),
+          entry_price_eur: existing.entry_price_eur ?? null,
+          risk_floor_eur: existing.risk_floor_eur ?? null,
+          buy_target_eur: toNum(body.buy_target_eur),
+          sell_target_eur: toNum(body.sell_target_eur),
+          target_note: body.target_note ? String(body.target_note).slice(0, 300) : existing.target_note ?? null,
+          updated_at: new Date().toISOString(),
+        };
+
+        const res = await fetch(`${sb.url}/rest/v1/user_positions?on_conflict=profile_id,symbol`, {
           method: "POST",
           headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
-          body: JSON.stringify([
-            {
-              symbol,
-              buy_target_eur: toNum(body.buy_target_eur),
-              sell_target_eur: toNum(body.sell_target_eur),
-              target_note: body.target_note ? String(body.target_note).slice(0, 300) : null,
-              updated_at: new Date().toISOString(),
-            },
-          ]),
+          body: JSON.stringify([row]),
         });
         if (!res.ok) {
-          return jsonResponse({ ok: false, error: `Supabase asset_targets: ${await res.text()}` }, res.status);
+          return jsonResponse({ ok: false, error: `Supabase user_positions targets: ${await res.text()}` }, res.status);
         }
         return jsonResponse({ ok: true, saved: await safeJson(res, null) });
       }
 
       if (request.method === "GET" && p === "/todos") {
         const res = await fetch(
-          `${sb.url}/rest/v1/depot_todos?select=*&order=is_done.asc,due_date.asc.nullslast,created_at.desc`,
+          `${sb.url}/rest/v1/depot_todos?profile_id=eq.${encodeURIComponent(profileId)}&select=*&order=is_done.asc,due_date.asc.nullslast,created_at.desc`,
           { headers: sb.headers }
         );
         return jsonResponse({ ok: res.ok, items: await safeJson(res, []) }, res.ok ? 200 : res.status);
@@ -692,6 +798,7 @@ export default {
       if (request.method === "POST" && p === "/todos") {
         if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
         const body = await request.json();
+        const pid = getProfileId(request, url, body);
         if (body.id && typeof body.is_done === "boolean") {
           const res = await fetch(`${sb.url}/rest/v1/depot_todos?id=eq.${encodeURIComponent(body.id)}`, {
             method: "PATCH",
@@ -708,6 +815,7 @@ export default {
           headers: { ...sb.headers, Prefer: "return=representation" },
           body: JSON.stringify([
             {
+              profile_id: pid,
               symbol: body.symbol ? String(body.symbol).trim() : null,
               title: title.slice(0, 240),
               category: ["KAUFEN", "VERKAUFEN", "RISIKO", "PRUEFEN"].includes(body.category) ? body.category : "PRUEFEN",
