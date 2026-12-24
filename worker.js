@@ -2,6 +2,7 @@ import { buildPushPayload } from "@block65/webcrypto-web-push";
 
 const ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_PROFILE = "default";
+const CATEGORY_FALLBACKS = ["PHARMA", "HEALTHCARE", "EQUITY", "STOCK", "OTHER", "SONSTIGE", "CORE"];
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -524,27 +525,45 @@ export default {
         if (!symbol) return jsonResponse({ ok: false, error: "Symbol fehlt" }, 400);
 
         const defaultCurrency = symbol.endsWith(".DE") ? "EUR" : symbol.endsWith(".CO") ? "DKK" : "USD";
-        const row = {
-          symbol,
-          name: name.slice(0, 120),
-          category: body.category ? String(body.category).trim().toUpperCase() : "SONSTIGE",
-          wkn: body.wkn ? String(body.wkn).trim().toUpperCase() : null,
-          isin: body.isin ? String(body.isin).trim().toUpperCase() : null,
-          currency: String(body.currency || defaultCurrency).toUpperCase(),
-          quote_provider: "yahoo",
-          provider_symbol: symbol,
-          is_active: true,
-        };
+        const requestedCategory = body.category ? String(body.category).trim().toUpperCase() : "PHARMA";
+        const candidates = [requestedCategory, ...CATEGORY_FALLBACKS].filter(
+          (val, idx, arr) => val && arr.indexOf(val) === idx
+        );
 
-        const res = await fetch(`${sb.url}/rest/v1/assets?on_conflict=symbol`, {
-          method: "POST",
-          headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
-          body: JSON.stringify([row]),
-        });
-        if (!res.ok) {
-          return jsonResponse({ ok: false, error: `Supabase add-asset: ${await res.text()}` }, res.status);
+        let lastErrText = "";
+        let lastStatus = 400;
+
+        for (const cat of candidates) {
+          const row = {
+            symbol,
+            name: name.slice(0, 120),
+            category: cat,
+            wkn: body.wkn ? String(body.wkn).trim().toUpperCase() : null,
+            isin: body.isin ? String(body.isin).trim().toUpperCase() : null,
+            currency: String(body.currency || defaultCurrency).toUpperCase(),
+            quote_provider: "yahoo",
+            provider_symbol: symbol,
+            is_active: true,
+          };
+
+          const res = await fetch(`${sb.url}/rest/v1/assets?on_conflict=symbol`, {
+            method: "POST",
+            headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+            body: JSON.stringify([row]),
+          });
+
+          if (res.ok) {
+            return jsonResponse({ ok: true, category_used: cat, asset: await safeJson(res, null) });
+          }
+
+          lastStatus = res.status;
+          lastErrText = await res.text();
+          if (!lastErrText.includes("assets_category_check")) {
+            break;
+          }
         }
-        return jsonResponse({ ok: true, asset: await safeJson(res, null) });
+
+        return jsonResponse({ ok: false, error: `Supabase add-asset: ${lastErrText}` }, lastStatus);
       }
 
       if (request.method === "POST" && (p === "/push-subscribe" || p === "/push/subscribe")) {
