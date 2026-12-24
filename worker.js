@@ -1,8 +1,7 @@
 import { buildPushPayload } from "@block65/webcrypto-web-push";
 
 const ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
-const DEFAULT_PROFILE = "default";
-const CATEGORY_FALLBACKS = ["PHARMA", "HEALTHCARE", "EQUITY", "STOCK", "OTHER", "SONSTIGE", "CORE"];
+const DEFAULT_PROFILE = "matthias";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -153,6 +152,67 @@ async function fetchYahooQuote(yahooSymbol, fallbackCurrency) {
   }
 }
 
+async function resolveIdentifierToAsset(rawQuery, env) {
+  const clean = String(rawQuery || "").trim().toUpperCase();
+  if (!clean) return null;
+
+  // 1. Optionaler OpenFIGI-Lookup für WKN / ISIN (falls OPENFIGI_API_KEY gesetzt)
+  if (env.OPENFIGI_API_KEY && /^[A-Z0-9]{6,12}$/.test(clean)) {
+    try {
+      const idType = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(clean) ? "ID_ISIN" : "WKN";
+      const res = await fetch("https://api.openfigi.com/v3/mapping", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-OPENFIGI-APIKEY": env.OPENFIGI_API_KEY,
+        },
+        body: JSON.stringify([{ idType, idValue: clean }]),
+      });
+      const data = await safeJson(res, []);
+      const first = data?.[0]?.data?.[0];
+      if (first?.ticker) {
+        const sym =
+          first.exchCode === "GY" || first.exchCode === "GR"
+            ? `${first.ticker}.DE`
+            : first.exchCode === "DC"
+            ? `${first.ticker}.CO`
+            : first.ticker;
+        return {
+          symbol: sym,
+          name: first.name || sym,
+          currency: sym.endsWith(".DE") ? "EUR" : sym.endsWith(".CO") ? "DKK" : "USD",
+          wkn: idType === "WKN" ? clean : null,
+          isin: idType === "ID_ISIN" ? clean : null,
+        };
+      }
+    } catch {}
+  }
+
+  // 2. Yahoo Finance Search (Ticker, Name, ISIN oder ggf. WKN)
+  try {
+    const res = await fetch(
+      `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(clean)}&quotesCount=6&newsCount=0`,
+      { headers: { "User-Agent": "Mozilla/5.0" } }
+    );
+    const data = await safeJson(res, {});
+    const hit = (data?.quotes || []).find(
+      (item) => item.symbol && ["EQUITY", "ETF", "CRYPTOCURRENCY", "INDEX"].includes(item.quoteType)
+    );
+    if (hit) {
+      const sym = String(hit.symbol).toUpperCase();
+      return {
+        symbol: sym,
+        name: hit.longname || hit.shortname || sym,
+        currency: sym.endsWith(".DE") ? "EUR" : sym.endsWith(".CO") ? "DKK" : "USD",
+        wkn: /^[A-Z0-9]{6}$/.test(clean) ? clean : null,
+        isin: /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(clean) ? clean : null,
+      };
+    }
+  } catch {}
+
+  return null;
+}
+
 async function fetchAssetQuote(asset, env) {
   const provSym = asset.provider_symbol || asset.symbol;
   const isCrypto = asset.quote_provider === "finnhub_crypto";
@@ -201,6 +261,47 @@ async function fetchAssetQuote(asset, env) {
   }
 
   return null;
+}
+
+async function upsertAssetFlexible(sb, payload) {
+  const symbol = String(payload.symbol || "").trim().toUpperCase();
+  const baseRow = {
+    symbol,
+    name: String(payload.name || symbol).trim().slice(0, 120),
+    category: String(payload.category || "ALLGEMEIN").trim().toUpperCase(),
+    wkn: payload.wkn ? String(payload.wkn).trim().toUpperCase() : null,
+    isin: payload.isin ? String(payload.isin).trim().toUpperCase() : null,
+    currency: String(payload.currency || (symbol.endsWith(".DE") ? "EUR" : symbol.endsWith(".CO") ? "DKK" : "USD")).toUpperCase(),
+    quote_provider: "yahoo",
+    provider_symbol: symbol,
+    is_active: true,
+  };
+
+  let res = await fetch(`${sb.url}/rest/v1/assets?on_conflict=symbol`, {
+    method: "POST",
+    headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+    body: JSON.stringify([baseRow]),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    // Fallback, falls ein DB-Trigger/Check noch einen alten Kategorie-Namen erwartet
+    if (errText.includes("assets_category_check")) {
+      const fallbackRow = { ...baseRow, category: "ALLGEMEIN" };
+      res = await fetch(`${sb.url}/rest/v1/assets?on_conflict=symbol`, {
+        method: "POST",
+        headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+        body: JSON.stringify([fallbackRow]),
+      });
+      if (!res.ok) {
+        throw new Error(`Supabase assets: ${await res.text()}`);
+      }
+    } else {
+      throw new Error(`Supabase assets: ${errText}`);
+    }
+  }
+
+  return await safeJson(res, [baseRow]);
 }
 
 async function syncBatchQuotes(sb, env, batchIndex, limit) {
@@ -453,17 +554,6 @@ async function evaluateAndSendBackgroundAlerts(sb, env) {
   return triggered;
 }
 
-function getTradingSessionHint() {
-  const now = new Date();
-  const h = Number(new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", hour12: false }).format(now));
-  const m = Number(new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", minute: "2-digit" }).format(now));
-  const t = h * 60 + m;
-  if (t >= 930 && t <= 1050) return "US + Xetra offen (engster Spread)";
-  if (t > 1050 && t <= 1320) return "US offen / DE-Späthandel";
-  if (t >= 450 && t < 930) return "Nur EU-Handel (abgeleiteter US-Kurs)";
-  return "Außerhalb Kernhandelszeit";
-}
-
 function hashString(str) {
   let h = 0;
   for (let i = 0; i < str.length; i++) h = ((h << 5) - h + str.charCodeAt(i)) | 0;
@@ -520,108 +610,83 @@ export default {
       if (request.method === "POST" && p === "/add-asset") {
         if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
         const body = await request.json().catch(() => ({}));
-        const symbol = String(body.symbol || "").trim().toUpperCase();
-        const name = String(body.name || symbol).trim();
-        if (!symbol) return jsonResponse({ ok: false, error: "Symbol fehlt" }, 400);
-
-        const defaultCurrency = symbol.endsWith(".DE") ? "EUR" : symbol.endsWith(".CO") ? "DKK" : "USD";
-        const requestedCategory = body.category ? String(body.category).trim().toUpperCase() : "PHARMA";
-        const candidates = [requestedCategory, ...CATEGORY_FALLBACKS].filter(
-          (val, idx, arr) => val && arr.indexOf(val) === idx
-        );
-
-        let lastErrText = "";
-        let lastStatus = 400;
-
-        for (const cat of candidates) {
-          const row = {
-            symbol,
-            name: name.slice(0, 120),
-            category: cat,
-            wkn: body.wkn ? String(body.wkn).trim().toUpperCase() : null,
-            isin: body.isin ? String(body.isin).trim().toUpperCase() : null,
-            currency: String(body.currency || defaultCurrency).toUpperCase(),
-            quote_provider: "yahoo",
-            provider_symbol: symbol,
-            is_active: true,
-          };
-
-          const res = await fetch(`${sb.url}/rest/v1/assets?on_conflict=symbol`, {
-            method: "POST",
-            headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
-            body: JSON.stringify([row]),
-          });
-
-          if (res.ok) {
-            return jsonResponse({ ok: true, category_used: cat, asset: await safeJson(res, null) });
-          }
-
-          lastStatus = res.status;
-          lastErrText = await res.text();
-          if (!lastErrText.includes("assets_category_check")) {
-            break;
-          }
-        }
-
-        return jsonResponse({ ok: false, error: `Supabase add-asset: ${lastErrText}` }, lastStatus);
+        if (!body.symbol) return jsonResponse({ ok: false, error: "Symbol fehlt" }, 400);
+        const saved = await upsertAssetFlexible(sb, body);
+        return jsonResponse({ ok: true, asset: saved });
       }
 
-      if (request.method === "POST" && (p === "/push-subscribe" || p === "/push/subscribe")) {
+      // Universelles Gerüst: WKN / ISIN / Ticker automatisch auflösen, speichern & Kurs holen
+      if (request.method === "POST" && p === "/intake-wkn") {
+        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
         const body = await request.json().catch(() => ({}));
-        const sub = body?.subscription || body;
-        const endpoint = String(sub?.endpoint || "").trim();
-        const p256dh = String(sub?.keys?.p256dh || "").trim();
-        const auth = String(sub?.keys?.auth || "").trim();
+        const rawInput = String(body.wkn || body.query || body.symbol || "").trim().toUpperCase();
+        const category = String(body.category || "ALLGEMEIN").trim().toUpperCase();
+        const addToProfile = body.add_to_profile !== false;
+        if (!rawInput) return jsonResponse({ ok: false, error: "WKN oder Suchbegriff fehlt" }, 400);
 
-        if (!endpoint.startsWith("https://") || !p256dh || !auth) {
-          return jsonResponse({ ok: false, error: "Ungültige Push-Subscription" }, 400);
+        const resolved = await resolveIdentifierToAsset(rawInput, env);
+        const queueEntry = {
+          profile_id: profileId,
+          query_raw: rawInput,
+          wkn: /^[A-Z0-9]{6}$/.test(rawInput) ? rawInput : null,
+          isin: /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(rawInput) ? rawInput : null,
+          category,
+          resolved_symbol: resolved?.symbol || null,
+          status: resolved ? "RESOLVED" : "NEEDS_SYMBOL",
+          updated_at: new Date().toISOString(),
+        };
+
+        await fetch(`${sb.url}/rest/v1/asset_intake_queue`, {
+          method: "POST",
+          headers: { ...sb.headers, Prefer: "return=minimal" },
+          body: JSON.stringify([queueEntry]),
+        }).catch(() => {});
+
+        if (!resolved) {
+          return jsonResponse(
+            {
+              ok: false,
+              needsSymbol: true,
+              error: `WKN/Begriff "${rawInput}" konnte extern nicht automatisch aufgelöst werden. Bitte Ticker angeben.`,
+            },
+            404
+          );
         }
 
-        if (body.oldEndpoint && body.oldEndpoint !== endpoint) {
-          await fetch(`${sb.url}/rest/v1/push_subscriptions?endpoint=eq.${encodeURIComponent(body.oldEndpoint)}`, {
-            method: "DELETE",
-            headers: sb.headers,
+        const saved = await upsertAssetFlexible(sb, {
+          ...resolved,
+          category,
+          wkn: body.wkn ? String(body.wkn).trim().toUpperCase() : resolved.wkn,
+        });
+
+        if (addToProfile) {
+          await fetch(`${sb.url}/rest/v1/user_positions?on_conflict=profile_id,symbol`, {
+            method: "POST",
+            headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=minimal" },
+            body: JSON.stringify([
+              {
+                profile_id: profileId,
+                symbol: resolved.symbol,
+                is_owned: false,
+                alert_enabled: false,
+                updated_at: new Date().toISOString(),
+              },
+            ]),
           }).catch(() => {});
         }
 
-        let res = await fetch(`${sb.url}/rest/v1/push_subscriptions?on_conflict=endpoint`, {
-          method: "POST",
-          headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
-          body: JSON.stringify([
-            {
-              endpoint,
-              p256dh,
-              auth,
-              user_agent: (request.headers.get("User-Agent") || "").slice(0, 220),
-              is_active: true,
-              last_seen_at: new Date().toISOString(),
-            },
-          ]),
-        });
-
-        if (!res.ok) {
-          res = await fetch(`${sb.url}/rest/v1/push_subscriptions?on_conflict=endpoint`, {
+        const q = await fetchAssetQuote(resolved, env);
+        if (q) {
+          await fetch(`${sb.url}/rest/v1/price_snapshots`, {
             method: "POST",
-            headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
-            body: JSON.stringify([{ endpoint, p256dh, auth }]),
-          });
+            headers: { ...sb.headers, Prefer: "return=minimal" },
+            body: JSON.stringify([
+              { symbol: resolved.symbol, price: q.price, currency: q.currency, source: `${q.source}-intake` },
+            ]),
+          }).catch(() => {});
         }
 
-        if (!res.ok) {
-          return jsonResponse({ ok: false, error: `Supabase push_subscriptions: ${await res.text()}` }, 500);
-        }
-        return jsonResponse({ ok: true, message: "Push-Abo gespeichert" });
-      }
-
-      if (request.method === "POST" && (p === "/push-test" || p === "/push/test")) {
-        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
-        const stats = await broadcastAlertNotification(sb, env, {
-          title: "Portfolio-Test-Alarm",
-          body: `Hintergrund-Push aktiv (Profil: ${profileId}).`,
-          url: `./?profile=${encodeURIComponent(profileId)}`,
-          tag: "portfolio-test",
-        });
-        return jsonResponse({ ok: true, ...stats });
+        return jsonResponse({ ok: true, resolved, asset: saved, quote: q || null });
       }
 
       if (request.method === "GET" && p === "/dashboard") {
@@ -639,10 +704,6 @@ export default {
             { headers: sb.headers }
           ),
         ]);
-
-        if (!assetsRes.ok) {
-          return jsonResponse({ ok: false, error: `Supabase assets: ${await assetsRes.text()}` }, 500);
-        }
 
         const [assets, userPos, targets, reports, snaps, news, todos] = await Promise.all([
           safeJson(assetsRes, []),
@@ -745,13 +806,11 @@ export default {
         const symbol = String(body.symbol || "").trim();
         if (!symbol) return jsonResponse({ ok: false, error: "symbol fehlt" }, 400);
         const pid = getProfileId(request, url, body);
-
         const existingRes = await fetch(
           `${sb.url}/rest/v1/user_positions?profile_id=eq.${encodeURIComponent(pid)}&symbol=eq.${encodeURIComponent(symbol)}&limit=1`,
           { headers: sb.headers }
         );
         const existing = (await safeJson(existingRes, []))?.[0] || {};
-
         const row = {
           profile_id: pid,
           symbol,
@@ -763,16 +822,12 @@ export default {
           sell_target_eur: existing.sell_target_eur ?? null,
           updated_at: new Date().toISOString(),
         };
-
         const res = await fetch(`${sb.url}/rest/v1/user_positions?on_conflict=profile_id,symbol`, {
           method: "POST",
           headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
           body: JSON.stringify([row]),
         });
-        if (!res.ok) {
-          return jsonResponse({ ok: false, error: `Supabase user_positions: ${await res.text()}` }, res.status);
-        }
-        return jsonResponse({ ok: true, data: await safeJson(res, null) });
+        return jsonResponse({ ok: res.ok, data: await safeJson(res, null) }, res.ok ? 200 : res.status);
       }
 
       if (request.method === "POST" && p === "/targets") {
@@ -781,13 +836,11 @@ export default {
         const symbol = String(body.symbol || "").trim();
         if (!symbol) return jsonResponse({ ok: false, error: "symbol fehlt" }, 400);
         const pid = getProfileId(request, url, body);
-
         const existingRes = await fetch(
           `${sb.url}/rest/v1/user_positions?profile_id=eq.${encodeURIComponent(pid)}&symbol=eq.${encodeURIComponent(symbol)}&limit=1`,
           { headers: sb.headers }
         );
         const existing = (await safeJson(existingRes, []))?.[0] || {};
-
         const row = {
           profile_id: pid,
           symbol,
@@ -800,106 +853,40 @@ export default {
           target_note: body.target_note ? String(body.target_note).slice(0, 300) : existing.target_note ?? null,
           updated_at: new Date().toISOString(),
         };
-
         const res = await fetch(`${sb.url}/rest/v1/user_positions?on_conflict=profile_id,symbol`, {
           method: "POST",
           headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
           body: JSON.stringify([row]),
         });
-        if (!res.ok) {
-          return jsonResponse({ ok: false, error: `Supabase user_positions targets: ${await res.text()}` }, res.status);
-        }
-        return jsonResponse({ ok: true, saved: await safeJson(res, null) });
+        return jsonResponse({ ok: res.ok, saved: await safeJson(res, null) }, res.ok ? 200 : res.status);
       }
 
-      if (request.method === "GET" && p === "/todos") {
-        const res = await fetch(
-          `${sb.url}/rest/v1/depot_todos?profile_id=eq.${encodeURIComponent(profileId)}&select=*&order=is_done.asc,due_date.asc.nullslast,created_at.desc`,
-          { headers: sb.headers }
-        );
-        return jsonResponse({ ok: res.ok, items: await safeJson(res, []) }, res.ok ? 200 : res.status);
-      }
-
-      if (request.method === "POST" && p === "/todos") {
-        if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
-        const body = await request.json();
-        const pid = getProfileId(request, url, body);
-        if (body.id && typeof body.is_done === "boolean") {
-          const res = await fetch(`${sb.url}/rest/v1/depot_todos?id=eq.${encodeURIComponent(body.id)}`, {
-            method: "PATCH",
-            headers: { ...sb.headers, Prefer: "return=representation" },
-            body: JSON.stringify({ is_done: body.is_done, updated_at: new Date().toISOString() }),
-          });
-          return jsonResponse({ ok: res.ok, data: await safeJson(res, null) }, res.ok ? 200 : res.status);
+      if (request.method === "POST" && (p === "/push-subscribe" || p === "/push/subscribe")) {
+        const body = await request.json().catch(() => ({}));
+        const sub = body?.subscription || body;
+        const endpoint = String(sub?.endpoint || "").trim();
+        const p256dh = String(sub?.keys?.p256dh || "").trim();
+        const auth = String(sub?.keys?.auth || "").trim();
+        if (!endpoint.startsWith("https://") || !p256dh || !auth) {
+          return jsonResponse({ ok: false, error: "Ungültige Push-Subscription" }, 400);
         }
-
-        const title = String(body.title || "").trim();
-        if (title.length < 2) return jsonResponse({ ok: false, error: "Titel zu kurz" }, 400);
-        const res = await fetch(`${sb.url}/rest/v1/depot_todos`, {
+        const res = await fetch(`${sb.url}/rest/v1/push_subscriptions?on_conflict=endpoint`, {
           method: "POST",
-          headers: { ...sb.headers, Prefer: "return=representation" },
-          body: JSON.stringify([
-            {
-              profile_id: pid,
-              symbol: body.symbol ? String(body.symbol).trim() : null,
-              title: title.slice(0, 240),
-              category: ["KAUFEN", "VERKAUFEN", "RISIKO", "PRUEFEN"].includes(body.category) ? body.category : "PRUEFEN",
-              due_date: body.due_date || null,
-            },
-          ]),
+          headers: { ...sb.headers, Prefer: "resolution=merge-duplicates,return=representation" },
+          body: JSON.stringify([{ endpoint, p256dh, auth, is_active: true, last_seen_at: new Date().toISOString() }]),
         });
-        return jsonResponse({ ok: res.ok, data: await safeJson(res, null) }, res.ok ? 201 : res.status);
+        return jsonResponse({ ok: res.ok }, res.ok ? 200 : 500);
       }
 
-      if (request.method === "DELETE" && p === "/todos") {
+      if (request.method === "POST" && (p === "/push-test" || p === "/push/test")) {
         if (!checkPin(request, env)) return jsonResponse({ ok: false, error: "Ungültiger Schutz-PIN" }, 401);
-        const id = url.searchParams.get("id");
-        if (!id) return jsonResponse({ ok: false, error: "id fehlt" }, 400);
-        const res = await fetch(`${sb.url}/rest/v1/depot_todos?id=eq.${encodeURIComponent(id)}`, {
-          method: "DELETE",
-          headers: sb.headers,
+        const stats = await broadcastAlertNotification(sb, env, {
+          title: "Portfolio-Test-Alarm",
+          body: `Hintergrund-Push aktiv (Profil: ${profileId}).`,
+          url: `./?profile=${encodeURIComponent(profileId)}`,
+          tag: "portfolio-test",
         });
-        return jsonResponse({ ok: res.ok }, res.ok ? 200 : res.status);
-      }
-
-      if (request.method === "GET" && p === "/dual-quote") {
-        const sym = (url.searchParams.get("symbol") || "").trim();
-        const assets = await safeJson(
-          await fetch(`${sb.url}/rest/v1/assets?symbol=eq.${encodeURIComponent(sym)}&limit=1`, { headers: sb.headers }),
-          []
-        );
-        const asset = assets?.[0];
-        if (!asset) return jsonResponse({ ok: false, error: "Nicht gefunden" }, 404);
-
-        const [fxObj, usQuote, euQuote] = await Promise.all([
-          fetchUsdEurFx(),
-          fetchAssetQuote(asset, env),
-          fetchYahooQuote(asset.eu_provider_symbol || (sym.endsWith(".DE") ? sym : null), "EUR"),
-        ]);
-        const usdToEur = fxObj?.rate || 0.93;
-        const usInEur = usQuote ? Number((usQuote.price * currencyFactor(usQuote.currency, usdToEur)).toFixed(2)) : null;
-
-        return jsonResponse({
-          ok: true,
-          symbol: sym,
-          fx: { usd_to_eur: usdToEur, source: fxObj?.source || "fallback" },
-          sessionHint: getTradingSessionHint(),
-          usQuote: usQuote ? { ...usQuote, price_eur: usInEur } : null,
-          euQuote: euQuote ? { ...euQuote, price_eur: euQuote.price } : null,
-        });
-      }
-
-      if (request.method === "GET" && p === "/disruptors") {
-        const [assetsRes, metricsRes] = await Promise.all([
-          fetch(`${sb.url}/rest/v1/assets?strategy_bucket=eq.DISRUPTOR&order=symbol.asc`, { headers: sb.headers }),
-          fetch(`${sb.url}/rest/v1/disruptor_metrics?select=*&order=early_indicator_score.desc`, { headers: sb.headers }),
-        ]);
-        const [assets, metrics] = await Promise.all([safeJson(assetsRes, []), safeJson(metricsRes, [])]);
-        const map = new Map((Array.isArray(assets) ? assets : []).map((a) => [a.symbol, a]));
-        return jsonResponse({
-          ok: true,
-          items: (Array.isArray(metrics) ? metrics : []).map((m) => ({ ...m, asset: map.get(m.symbol) || null })),
-        });
+        return jsonResponse({ ok: true, ...stats });
       }
 
       if ((request.method === "GET" || request.method === "POST") && p === "/sync-quotes") {
@@ -914,8 +901,7 @@ export default {
         const sym = (url.searchParams.get("symbol") || "").trim();
         const batch = clampInt(url.searchParams.get("batch"), 0, 0, 20);
         const limit = clampInt(url.searchParams.get("limit"), 12, 1, 20);
-        const result = await syncNewsBatch(sb, env, sym, batch, limit);
-        return jsonResponse(result);
+        return jsonResponse(await syncNewsBatch(sb, env, sym, batch, limit));
       }
 
       if (request.method === "GET" && p === "/history") {
@@ -927,7 +913,6 @@ export default {
         );
         const asset = assets?.[0];
         if (!asset) return jsonResponse({ ok: false, error: "Nicht gefunden" }, 404);
-
         const ySym = asset.quote_provider === "finnhub_crypto" ? `${asset.symbol}-USD` : asset.provider_symbol || asset.symbol;
         const rangeMap = {
           "1d": { range: "1d", interval: "5m" },
@@ -936,44 +921,23 @@ export default {
           max: { range: "max", interval: "1wk" },
         };
         const cfg = rangeMap[rangeKey] || rangeMap["1y"];
-
         const yRes = await fetch(
           `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?range=${cfg.range}&interval=${cfg.interval}`,
           { headers: { "User-Agent": "Mozilla/5.0" } }
         );
         const yData = await yRes.json();
         const result = yData?.chart?.result?.[0];
-        if (!yRes.ok || !result?.timestamp) {
-          return jsonResponse({ ok: false, error: "Keine Historie verfügbar" }, 502);
-        }
-
+        if (!yRes.ok || !result?.timestamp) return jsonResponse({ ok: false, error: "Keine Historie verfügbar" }, 502);
         const adj = result.indicators?.adjclose?.[0]?.adjclose;
         const closes = result.indicators?.quote?.[0]?.close || [];
         const series = [];
         for (let i = 0; i < result.timestamp.length; i++) {
           const c = toNum(adj?.[i] ?? closes[i]);
           if (c !== null && c > 0) {
-            const d = new Date(result.timestamp[i] * 1000);
-            const label =
-              rangeKey === "1d"
-                ? d.toLocaleTimeString("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit" })
-                : rangeKey === "1w"
-                ? d.toLocaleString("de-DE", { timeZone: "Europe/Berlin", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
-                : d.toISOString().slice(0, 10);
-            series.push({
-              ts: result.timestamp[i],
-              date: label,
-              close: Number(c.toFixed(4)),
-            });
+            series.push({ ts: result.timestamp[i], date: new Date(result.timestamp[i] * 1000).toISOString().slice(0, 10), close: Number(c.toFixed(4)) });
           }
         }
-        return jsonResponse({
-          ok: true,
-          symbol: sym,
-          range: rangeKey,
-          currency: result.meta?.currency || asset.currency || "USD",
-          series,
-        });
+        return jsonResponse({ ok: true, symbol: sym, range: rangeKey, currency: result.meta?.currency || asset.currency || "USD", series });
       }
 
       return jsonResponse({ ok: false, error: `Not found: ${p}` }, 404);
@@ -989,9 +953,7 @@ export default {
         const now = new Date(event.scheduledTime || Date.now());
         const slot = Math.floor(now.getUTCMinutes() / 15) % 4;
         await syncBatchQuotes(sb, env, slot, 12);
-        if (now.getUTCMinutes() === 0) {
-          await syncNewsBatch(sb, env, "", 0, 15);
-        }
+        if (now.getUTCMinutes() === 0) await syncNewsBatch(sb, env, "", 0, 15);
         await evaluateAndSendBackgroundAlerts(sb, env);
       })()
     );
